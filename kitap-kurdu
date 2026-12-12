@@ -23,7 +23,7 @@ gi.require_version("Poppler", "0.18")
 from gi.repository import Gtk, Gdk, GLib, Gio, Poppler, Pango
 import cairo
 
-VERSION = "2.1.0"
+VERSION = "2.1.1"
 # Telefonda (omalauncher içinde) mi: telefonun klasörleri, dosya seçicisi ve paylaşım menüsü yalnızca orada var.
 # Masaüstü Linux'ta onların yerine masaüstünün dosya seçicisi ve dosya yöneticisi kullanılır.
 PHONE = shutil.which("omalauncher") is not None
@@ -460,6 +460,7 @@ class Reader(Gtk.Application):
         button:checked, button:checked label {{ background: {fg}; color: {bg}; }}
         label {{ color: {fg}; }}
         .muted {{ color: {muted}; }}
+        .version {{ font-size: 10px; }}
         .title {{ font-weight: bold; font-size: 17px; }}
         .section {{ font-weight: bold; font-size: 14px; color: {muted}; margin: 10px 10px 0 10px; }}
         .card {{ border: 1px solid alpha({fg}, 0.25); border-radius: 6px; padding: 8px; }}
@@ -488,9 +489,15 @@ class Reader(Gtk.Application):
         box.add_css_class("bg")
         bar = Gtk.Box(spacing=6)
         bar.add_css_class("bar")
-        t = Gtk.Label(label=APP, xalign=0, hexpand=True)
+        tb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, valign=Gtk.Align.CENTER)
+        t = Gtk.Label(label=APP, xalign=0)
         t.add_css_class("title")
-        bar.append(t)
+        tb.append(t)
+        v = Gtk.Label(label=f"sürüm {VERSION}", xalign=0)
+        v.add_css_class("muted")
+        v.add_css_class("version")
+        tb.append(v)
+        bar.append(tb)
         b = Gtk.Button(label="＋ Aç", tooltip_text="Telefondan kitap seç" if PHONE else "Kitap seç")
         b.connect("clicked", self.on_pick if PHONE else self.on_pick_desktop)
         bar.append(b)
