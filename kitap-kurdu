@@ -3,7 +3,7 @@
 # GTK4 + Poppler (PDF) + Python'un kendi zip/HTML ayrıştırıcısı (EPUB).
 # Veriler ~/.local/share/kitap-kurdu altında, kitapların kopyaları ~/Kitap Kurdu Kitaplığı'nda; hiçbir şey dışarı gitmez.
 import os, sys, json, glob, hashlib, re, subprocess, threading, time, faulthandler, traceback
-import zipfile, posixpath, html
+import zipfile, posixpath, html, shutil
 from html.parser import HTMLParser
 import xml.etree.ElementTree as ET
 
@@ -23,7 +23,10 @@ gi.require_version("Poppler", "0.18")
 from gi.repository import Gtk, Gdk, GLib, Gio, Poppler, Pango
 import cairo
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
+# Telefonda (omalauncher içinde) mi: telefonun klasörleri, dosya seçicisi ve paylaşım menüsü yalnızca orada var.
+# Masaüstü Linux'ta onların yerine masaüstünün dosya seçicisi ve dosya yöneticisi kullanılır.
+PHONE = shutil.which("omalauncher") is not None
 APP = "Kitap Kurdu"
 DATA = os.path.expanduser("~/.local/share/kitap-kurdu")
 LIB = os.path.expanduser("~/Kitap Kurdu Kitaplığı")
@@ -488,12 +491,13 @@ class Reader(Gtk.Application):
         t = Gtk.Label(label=APP, xalign=0, hexpand=True)
         t.add_css_class("title")
         bar.append(t)
-        b = Gtk.Button(label="＋ Aç", tooltip_text="Telefondan kitap seç")
-        b.connect("clicked", self.on_pick)
+        b = Gtk.Button(label="＋ Aç", tooltip_text="Telefondan kitap seç" if PHONE else "Kitap seç")
+        b.connect("clicked", self.on_pick if PHONE else self.on_pick_desktop)
         bar.append(b)
-        b = Gtk.Button(label="⟳", tooltip_text="Telefondaki klasörleri yenile")
-        b.connect("clicked", lambda *_: self.sync_phone(force=True))
-        bar.append(b)
+        if PHONE:
+            b = Gtk.Button(label="⟳", tooltip_text="Telefondaki klasörleri yenile")
+            b.connect("clicked", lambda *_: self.sync_phone(force=True))
+            bar.append(b)
         self.lib_theme_btn = Gtk.Button(label=THEME_ICONS[self.state["theme"]], tooltip_text="Tema")
         self.lib_theme_btn.connect("clicked", self.on_theme)
         bar.append(self.lib_theme_btn)
@@ -622,7 +626,8 @@ class Reader(Gtk.Application):
                                         lambda it=it: self.open_phone(it), None,
                                         ("yerel", lp) if ready else ("tel", it)))
         folders = sorted({it["folder"] for it in self.state["phone"]})
-        section("Telefonda: " + ", ".join(folders) if folders else "Telefonda", cards)
+        if PHONE:
+            section("Telefonda: " + ", ".join(folders) if folders else "Telefonda", cards)
         cards = []
         for p, b in added:
             cards.append(self.make_card(b.get("title") or os.path.basename(p), kind_of(p), "yeni",
@@ -630,8 +635,12 @@ class Reader(Gtk.Application):
                                         ("yerel", p) if os.path.exists(p) else None))
         section("Eklenenler", cards)
         if not self.lib_box.get_first_child():
-            self.lib_status.set_text("Henüz kitap yok. \"＋ Aç\" ile telefondan bir PDF ya da EPUB seç. "
-                                     "Launcher ayarlarında (izinler) bir klasöre izin verirsen içindeki kitaplar burada kendiliğinden görünür.")
+            self.lib_status.set_text(
+                "Henüz kitap yok. \"＋ Aç\" ile telefondan bir PDF ya da EPUB seç. Launcher ayarlarında (izinler) "
+                "bir klasöre izin verirsen içindeki kitaplar burada kendiliğinden görünür." if PHONE else
+                "Henüz kitap yok. \"＋ Aç\" ile bir PDF ya da EPUB seç; ya da bir kitabı Kitap Kurdu ile aç.")
+        elif not PHONE:
+            self.lib_status.set_text("")
         GLib.idle_add(self._next_thumb)
 
     def _next_thumb(self):
@@ -687,7 +696,7 @@ class Reader(Gtk.Application):
 
     def sync_phone(self, force=False):
         """Launcher'a izin verilmiş telefon klasörlerindeki PDF ve EPUB'ları listeler (kopyalamaz)."""
-        if self._busy and not force:
+        if not PHONE or (self._busy and not force):
             return
         self.lib_status.set_text("Telefondaki klasörlere bakılıyor…")
 
@@ -758,7 +767,7 @@ class Reader(Gtk.Application):
         pop = Gtk.Popover()
         pop.set_parent(widget)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        acts = [("Paylaş", lambda: self.share(path))]
+        acts = [("Paylaş" if PHONE else "Klasörde göster", lambda: self.share(path))]
         if path.startswith(LIB + os.sep):
             acts.append(("Kopyayı sil (yer açar)", lambda: self.remove_book(path, delete=True)))
         acts.append(("Listeden çıkar", lambda: self.remove_book(path)))
@@ -801,6 +810,31 @@ class Reader(Gtk.Application):
         if refresh:
             self.refresh_library()
         return added
+
+    def on_pick_desktop(self, *_):
+        """Masaüstünde: dosya seçiciyle PDF/EPUB seçilir, yerinde açılır (kopyalanmaz)."""
+        dlg = Gtk.FileDialog(title="Kitap seç")
+        flt = Gtk.FileFilter(name="PDF ve EPUB")
+        for pat in ("*.pdf", "*.PDF", "*.epub", "*.EPUB"):
+            flt.add_pattern(pat)
+        store = Gio.ListStore.new(Gtk.FileFilter)
+        store.append(flt)
+        dlg.set_filters(store)
+        dlg.set_default_filter(flt)
+
+        def done(d, res):
+            try:
+                files = d.open_multiple_finish(res)
+            except GLib.Error:
+                return  # vazgeçildi
+            paths = [files.get_item(i).get_path() for i in range(files.get_n_items())]
+            paths = [p for p in paths if p and p.lower().endswith(EXTS)]
+            if not paths:
+                return
+            self.add_to_library(paths)
+            if len(paths) == 1:
+                self.open_path(paths[0])
+        dlg.open_multiple(self.win, None, done)
 
     def on_pick(self, *_):
         self.lib_status.set_text("Telefonda dosya seçiciyi açtım…")
@@ -890,7 +924,7 @@ class Reader(Gtk.Application):
         b = Gtk.Button(label="Kopyala"); b.connect("clicked", lambda *_: (pop.popdown(), self.copy())); pv.append(b)
         self.split_btn = Gtk.ToggleButton(label="Çift sayfayı böl", active=True)
         self.split_handler = self.split_btn.connect("toggled", self.on_split_toggle); pv.append(self.split_btn)
-        b = Gtk.Button(label="Paylaş"); b.connect("clicked", lambda *_: (pop.popdown(), self.book and self.share(self.book.path))); pv.append(b)
+        b = Gtk.Button(label="Paylaş" if PHONE else "Klasörde göster"); b.connect("clicked", lambda *_: (pop.popdown(), self.book and self.share(self.book.path))); pv.append(b)
         pop.set_child(pv)
         r2.append(more)
         top.append(r2)
@@ -1417,7 +1451,11 @@ class Reader(Gtk.Application):
         self.note(f"Kopyalandı: {what} ({len(text)} karakter).")
 
     def share(self, path):
-        subprocess.Popen(["omalauncher", "share", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if PHONE:
+            subprocess.Popen(["omalauncher", "share", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            # masaüstünde: dosyanın klasörünü, dosya seçili olarak, dosya yöneticisinde açar
+            Gtk.FileLauncher.new(Gio.File.new_for_path(path)).open_containing_folder(self.win, None, None)
 
     def note(self, text):
         self.status.set_visible(bool(text))

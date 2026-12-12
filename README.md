@@ -6,7 +6,7 @@
 
 PDF ve EPUB'ları e-kitap gibi okumak için sade, hafif, dokunmaya uygun bir okuyucu. Android telefonda,
 [omalauncher](https://github.com/SimonSchubert/omalauncher) içinde çalışan Arch Linux ARM için yazıldı;
-GTK4 olan her Linux'ta da çalışır.
+GTK4 olan masaüstü Linux'ta da çalışır.
 
 Yalnızca okumak için: bölme, birleştirme ya da düzenleme yok.
 
@@ -40,6 +40,15 @@ Sonra uygulama listesinden **Kitap Kurdu**'nu açın ya da `kitap-kurdu kitap.pd
 Ayarlar, kaldığın yerler ve kapaklar `~/.local/share/kitap-kurdu` içinde durur. Hiçbir şey internete
 gönderilmez.
 
+### Masaüstü Linux'ta
+
+Arch'ta aynı `./install.sh` ile kurulur. Başka dağıtımlarda paketleri kendi paket yöneticinizle kurup
+(GTK4, PyGObject, Poppler GLib, pycairo, Pillow; ör. Debian/Ubuntu'da
+`python3-gi gir1.2-gtk-4.0 gir1.2-poppler-0.18 python3-gi-cairo python3-pil`) `kitap-kurdu` dosyasını
+PATH'e kopyalamak yeter. Masaüstünde "＋ Aç" masaüstünün dosya seçicisini açar ve kitaplar yerinde
+açılır (kopyalanmaz), "Paylaş" yerine "Klasörde göster" vardır; telefon klasörleri bölümü yalnız
+telefonda görünür.
+
 ## Lisans
 
 MIT
@@ -52,7 +61,7 @@ MIT
 
 *Kitap kurdu* is Turkish for "bookworm". A simple, light, touch-friendly reader for reading PDFs and EPUBs
 like e-books. Written for Arch Linux ARM running inside [omalauncher](https://github.com/SimonSchubert/omalauncher)
-on an Android phone; it runs on any Linux with GTK4. The interface is in Turkish.
+on an Android phone; it runs on desktop Linux with GTK4 too. The interface is in Turkish.
 
 For reading only: no splitting, merging or editing.
 
@@ -85,6 +94,15 @@ The script installs `python-gobject gtk4 poppler-glib python-cairo python-pillow
 
 Settings, reading positions and covers are kept in `~/.local/share/kitap-kurdu`. Nothing is sent to the
 internet.
+
+### On desktop Linux
+
+On Arch, the same `./install.sh`. On other distributions, install the packages with their package manager
+(GTK4, PyGObject, Poppler GLib, pycairo, Pillow; on Debian/Ubuntu
+`python3-gi gir1.2-gtk-4.0 gir1.2-poppler-0.18 python3-gi-cairo python3-pil`) and copy `kitap-kurdu`
+into your PATH. On a desktop "＋ Aç" opens the desktop's file chooser and books open where they are
+(nothing is copied), "Paylaş" becomes "Klasörde göster" (show in folder), and the phone folders section
+shows only on the phone.
 
 ## License
 
