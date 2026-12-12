@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Kitap Kurdu
+GenericName=E-kitap okuyucu
+Comment=PDF ve EPUB'ları e-mürekkep görünümünde, metin modu, yer imi ve aramayla oku
+Exec=kitap-kurdu %f
+Icon=kitap-kurdu
+Terminal=false
+Categories=Office;Viewer;
+MimeType=application/pdf;application/epub+zip;
+StartupNotify=false

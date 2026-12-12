@@ -1,0 +1,1638 @@
+#!/usr/bin/env python3
+# Kitap Kurdu: PDF ve EPUB'ları e-kitap gibi okumak için sade, hafif, dokunmaya uygun bir okuyucu.
+# GTK4 + Poppler (PDF) + Python'un kendi zip/HTML ayrıştırıcısı (EPUB).
+# Veriler ~/.local/share/kitap-kurdu altında, kitapların kopyaları ~/Kitap Kurdu Kitaplığı'nda; hiçbir şey dışarı gitmez.
+import os, sys, json, glob, hashlib, re, subprocess, threading, time, faulthandler, traceback
+import zipfile, posixpath, html
+from html.parser import HTMLParser
+import xml.etree.ElementTree as ET
+
+# Telefonda GPU yok: GTK'nın OpenGL çizicisi (llvmpipe) ağır; basit cairo çizicisi hafif ve sağlam.
+os.environ.setdefault("GSK_RENDERER", "cairo")
+os.environ.setdefault("GTK_A11Y", "none")
+# Android bir uygulamanın en çok 32 alt sürecine izin veriyor; fazlasında terminali öldürüyor. GTK'nın
+# kendiliğinden başlattığı yardımcı süreçler (masaüstü portalları, erişilebilirlik) kapalı.
+os.environ.setdefault("GDK_DEBUG", "no-portals")
+os.environ.setdefault("GTK_USE_PORTAL", "0")
+os.environ.setdefault("NO_AT_BRIDGE", "1")
+import io
+from PIL import Image
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Poppler", "0.18")
+from gi.repository import Gtk, Gdk, GLib, Gio, Poppler, Pango
+import cairo
+
+VERSION = "2.0.0"
+APP = "Kitap Kurdu"
+DATA = os.path.expanduser("~/.local/share/kitap-kurdu")
+LIB = os.path.expanduser("~/Kitap Kurdu Kitaplığı")
+THUMBS = os.path.join(DATA, "kapaklar")
+STATE = os.path.join(DATA, "durum.json")
+LOG = os.path.join(DATA, "hata.log")
+EXTS = (".pdf", ".epub")
+
+# PDF Okur'dan (eski ad) kalan veriler taşınır.
+_old = os.path.expanduser("~/.local/share/pdf-okur")
+if os.path.isdir(_old) and not os.path.exists(DATA):
+    os.rename(_old, DATA)
+os.makedirs(DATA, exist_ok=True)
+os.makedirs(LIB, exist_ok=True)
+_log = open(LOG, "a", buffering=1)
+faulthandler.enable(_log)
+sys.excepthook = lambda t, v, tb: (_log.write(time.strftime("%F %T ") + "".join(traceback.format_exception(t, v, tb))),
+                                   sys.__excepthook__(t, v, tb))
+
+
+def log(msg):
+    _log.write(time.strftime("%F %T ") + msg + "\n")
+
+
+THEMES = {
+    # ad: (arka plan, yazı, soluk yazı, PDF sayfa çarpanı, PDF'i ters çevir)
+    "eink":  ("#f4f2ec", "#111111", "#6b6b6b", (0.965, 0.955, 0.93), False),
+    "sepya": ("#efe4cc", "#3a2e1f", "#7a6a55", (0.94, 0.88, 0.75), False),
+    "gece":  ("#111111", "#cfcfcf", "#7d7d7d", (0.80, 0.80, 0.78), True),
+}
+THEME_ICONS = {"eink": "☀", "sepya": "◐", "gece": "☾"}
+FONTS = ["DejaVu Serif", "Liberation Serif", "DejaVu Sans"]
+
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            s = json.load(f)
+    except Exception:
+        s = {}
+    s.setdefault("books", {})
+    s.setdefault("phone", [])
+    s.setdefault("theme", "eink")
+    s.setdefault("font_size", 19)
+    s.setdefault("font", FONTS[0])
+    return s
+
+
+def save_state(s):
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(s, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, STATE)
+
+
+def human(n):
+    return f"{n / 1048576:.1f} MB" if n >= 1048576 else f"{max(1, n // 1024)} KB"
+
+
+def reflow(text):
+    """PDF sayfa metnini e-kitap paragraflarına çevirir: satır sonlarını birleştirir,
+    satır sonunda bölünmüş kelimeleri (hece-) yeniden birleştirir."""
+    lines = [l.rstrip() for l in text.replace("\r", "").split("\n")]
+    lens = sorted(len(l.strip()) for l in lines if l.strip())
+    full = lens[int(len(lens) * 0.8)] if lens else 60
+    paras, cur, prev_len = [], "", 0
+    for ln in lines:
+        s = re.sub(r"\s+", " ", ln.strip())
+        if not s:
+            if cur:
+                paras.append(cur)
+            cur, prev_len = "", 0
+            continue
+        if not cur:
+            cur = s
+        elif cur.endswith("-") and len(cur) > 1 and cur[-2].isalpha() and s[:1].islower():
+            cur = cur[:-1] + s
+        elif (prev_len < full * 0.7 and re.search(r"[.!?:…\"”»]$", cur)) or prev_len < full * 0.45 \
+                or re.match(r"^(\d+[.)]|[•▪◦–-]\s|[a-zçğıöşü][.)]\s)", s):
+            paras.append(cur)
+            cur = s
+        else:
+            cur += " " + s
+        prev_len = len(s)
+    if cur:
+        paras.append(cur)
+    return "\n".join(paras)
+
+
+# ---------------- kitap türleri ----------------
+class PdfBook:
+    kind = "pdf"
+
+    def __init__(self, path):
+        self.path = path
+        self.doc = Poppler.Document.new_from_file(GLib.filename_to_uri(os.path.abspath(path), None), None)
+        self.n = self.doc.get_n_pages()
+        self.title = (self.doc.get_title() or "").strip() or os.path.splitext(os.path.basename(path))[0]
+
+    def page(self, i):
+        return self.doc.get_page(i)
+
+    def text(self, i):
+        return self.page(i).get_text() or ""
+
+    def toc(self):
+        out = []
+
+        def walk(it, depth):
+            while it:
+                try:
+                    act = it.get_action()
+                    title = act.any.title or ""
+                    page = None
+                    if act.type == Poppler.ActionType.GOTO_DEST:
+                        dest = act.goto_dest.dest
+                        if dest.type == Poppler.DestType.NAMED:
+                            dest = self.doc.find_dest(dest.named_dest)
+                        if dest:
+                            page = dest.page_num - 1
+                    if title and page is not None and page >= 0:
+                        out.append((title, page, depth))
+                    child = it.get_child()
+                    if child:
+                        walk(child, depth + 1)
+                except Exception:
+                    pass
+                if not it.next():
+                    break
+        it = Poppler.IndexIter.new(self.doc)
+        if it:
+            walk(it, 0)
+        return out
+
+    def cover_png(self, png):
+        pg = self.page(0)
+        w, h = pg.get_size()
+        sc = 220 / w
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 220, max(1, int(h * sc)))
+        cr = cairo.Context(surf)
+        cr.set_source_rgb(1, 1, 1); cr.paint()
+        cr.scale(sc, sc)
+        pg.render(cr)
+        surf.write_to_png(png)
+
+
+class EpubBook:
+    kind = "epub"
+
+    def __init__(self, path):
+        self.path = path
+        self.z = zipfile.ZipFile(path)
+        cont = ET.fromstring(self.z.read("META-INF/container.xml"))
+        self.opf = cont.find(".//{*}rootfile").get("full-path")
+        self.base = posixpath.dirname(self.opf)
+        opf = ET.fromstring(self.z.read(self.opf))
+        self.items = {}
+        self.nav = self.ncx = self.cover = None
+        cover_id = None
+        for m in opf.findall(".//{*}meta"):
+            if m.get("name") == "cover":
+                cover_id = m.get("content")
+        for it in opf.findall(".//{*}item"):
+            full = self.full(self.base, it.get("href"))
+            self.items[it.get("id")] = (full, it.get("media-type", ""))
+            props = it.get("properties", "") or ""
+            if "nav" in props.split():
+                self.nav = full
+            if it.get("media-type") == "application/x-dtbncx+xml":
+                self.ncx = full
+            if "cover-image" in props.split() or it.get("id") == cover_id:
+                self.cover = full
+        self.spine = []
+        for ref in opf.findall(".//{*}itemref"):
+            item = self.items.get(ref.get("idref"))
+            if item and ("html" in item[1] or item[0].endswith((".xhtml", ".html", ".htm"))):
+                self.spine.append(item[0])
+        self.n = max(1, len(self.spine))
+        t = opf.find(".//{*}title")
+        self.title = (t.text or "").strip() if t is not None and t.text else os.path.splitext(os.path.basename(path))[0]
+        self._plain = {}
+
+    @staticmethod
+    def full(base, href):
+        href = html.unescape(href or "").split("#")[0]
+        return posixpath.normpath(posixpath.join(base, href)) if href else ""
+
+    def read(self, name):
+        try:
+            return self.z.read(name)
+        except KeyError:
+            from urllib.parse import unquote
+            return self.z.read(unquote(name))
+
+    def chapter(self, i):
+        return self.read(self.spine[i]).decode("utf-8", "replace") if self.spine else ""
+
+    def text(self, i):
+        if i not in self._plain:
+            raw = self.chapter(i)
+            raw = re.sub(r"(?is)<(head|script|style)\b.*?</\1>", " ", raw)
+            raw = re.sub(r"(?i)<(br|/p|/div|/h\d|/li)\b[^>]*>", "\n", raw)
+            raw = html.unescape(re.sub(r"<[^>]+>", "", raw))
+            self._plain[i] = "\n".join(re.sub(r"[ \t\r\f\v]+", " ", l).strip() for l in raw.split("\n") if l.strip())
+        return self._plain[i]
+
+    def toc(self):
+        out = []
+        idx = {p: i for i, p in enumerate(self.spine)}
+        try:
+            if self.nav:
+                doc = self.read(self.nav).decode("utf-8", "replace")
+                m = re.search(r'(?is)<nav[^>]*toc[^>]*>(.*?)</nav>', doc) or re.search(r"(?is)<nav[^>]*>(.*?)</nav>", doc)
+                body = m.group(1) if m else ""
+                depth = 0
+                for tok in re.finditer(r'(?is)<(/?)ol\b|<a\b[^>]*href="([^"]*)"[^>]*>(.*?)</a>', body):
+                    if tok.group(2) is None:
+                        depth += -1 if tok.group(1) else 1
+                        continue
+                    p = self.full(posixpath.dirname(self.nav), tok.group(2))
+                    title = html.unescape(re.sub(r"<[^>]+>", "", tok.group(3))).strip()
+                    if title and p in idx:
+                        out.append((title, idx[p], max(0, depth - 1)))
+            if not out and self.ncx:
+                root = ET.fromstring(self.read(self.ncx))
+                def walk(node, depth):
+                    for np in node.findall("{*}navPoint"):
+                        lab = np.find(".//{*}text")
+                        src = np.find("{*}content")
+                        if lab is not None and src is not None:
+                            p = self.full(posixpath.dirname(self.ncx), src.get("src"))
+                            if p in idx and (lab.text or "").strip():
+                                out.append((lab.text.strip(), idx[p], depth))
+                        walk(np, depth + 1)
+                nm = root.find("{*}navMap")
+                if nm is not None:
+                    walk(nm, 0)
+        except Exception as e:
+            log(f"epub içindekiler: {e}")
+        return out
+
+    def cover_png(self, png):
+        data = self.read(self.cover) if self.cover else None
+        if not data:
+            # kapak bildirilmemişse ilk bölümdeki ilk resim
+            m = re.search(r'(?is)<img[^>]+src="([^"]+)"|<image[^>]+href="([^"]+)"', self.chapter(0)) if self.spine else None
+            if not m:
+                raise ValueError("kapak yok")
+            data = self.read(self.full(posixpath.dirname(self.spine[0]), m.group(1) or m.group(2)))
+        im = Image.open(io.BytesIO(data))
+        im.thumbnail((220, 400))
+        im.convert("RGB").save(png, "PNG")
+
+
+def kind_of(path):
+    return "epub" if path.lower().endswith(".epub") else "pdf"
+
+
+def open_book(path):
+    return EpubBook(path) if path.lower().endswith(".epub") else PdfBook(path)
+
+
+class HtmlToBuffer(HTMLParser):
+    """EPUB bölümünü (XHTML) metin kutusuna biçimiyle yazar: başlıklar, kalın, italik, alıntı, resim."""
+    BLOCK = {"p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "blockquote", "section", "article",
+             "tr", "table", "ul", "ol", "dd", "dt", "pre", "figure", "figcaption", "hr", "body"}
+    SKIP = {"head", "script", "style", "title"}
+
+    def __init__(self, buf, book, chapter_path, max_w):
+        super().__init__(convert_charrefs=True)
+        self.buf, self.book, self.dir, self.max_w = buf, book, posixpath.dirname(chapter_path), max_w
+        self.stack, self.skip, self.line_start, self.pre = [], 0, True, 0
+
+    def nl(self):
+        if not self.line_start:
+            self.buf.insert(self.buf.get_end_iter(), "\n")
+            self.line_start = True
+
+    def tags(self):
+        names = set()
+        for t in self.stack:
+            if t in ("h1", "h2"):
+                names.add("h1" if t == "h1" else "h2")
+            elif t in ("h3", "h4", "h5", "h6"):
+                names.add("h3")
+            elif t in ("i", "em", "cite"):
+                names.add("i")
+            elif t in ("b", "strong"):
+                names.add("b")
+            elif t == "blockquote":
+                names.add("quote")
+            elif t in ("sup", "sub"):
+                names.add("small")
+        return list(names)
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.SKIP:
+            self.skip += 1
+            return
+        if tag in self.BLOCK:
+            self.nl()
+        if tag == "br":
+            self.buf.insert(self.buf.get_end_iter(), "\n")
+            self.line_start = True
+            return
+        if tag == "pre":
+            self.pre += 1
+        if tag in ("img", "image"):
+            a = dict(attrs)
+            src = a.get("src") or a.get("href") or a.get("xlink:href")
+            if src and not src.lower().endswith(".svg"):
+                self.image(src)
+            return
+        if tag not in ("meta", "link", "hr", "input", "col", "source", "wbr"):
+            self.stack.append(tag)
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if tag not in ("img", "image", "br") and self.stack and self.stack[-1] == tag:
+            self.stack.pop()
+
+    def handle_endtag(self, tag):
+        if tag in self.SKIP:
+            self.skip = max(0, self.skip - 1)
+            return
+        if tag == "pre":
+            self.pre = max(0, self.pre - 1)
+        if tag in self.stack:
+            while self.stack:
+                if self.stack.pop() == tag:
+                    break
+        if tag in self.BLOCK:
+            self.nl()
+
+    def handle_data(self, data):
+        if self.skip:
+            return
+        if not self.pre:
+            data = re.sub(r"\s+", " ", data)
+            if self.line_start:
+                data = data.lstrip()
+        if not data:
+            return
+        self.buf.insert_with_tags_by_name(self.buf.get_end_iter(), data, *self.tags())
+        self.line_start = data.endswith("\n")
+
+    def image(self, src):
+        try:
+            data = self.book.read(EpubBook.full(self.dir, src))
+            im = Image.open(io.BytesIO(data))
+            im.thumbnail((self.max_w, 2000))
+            out = io.BytesIO()
+            im.convert("RGBA").save(out, "PNG")
+            self.nl()
+            self.buf.insert_paintable(self.buf.get_end_iter(), Gdk.Texture.new_from_bytes(GLib.Bytes.new(out.getvalue())))
+            self.line_start = False
+            self.nl()
+        except Exception as e:
+            log(f"epub resim {src}: {e}")
+
+
+# ---------------- uygulama ----------------
+class Reader(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="dev.jeboaa.kitapkurdu", flags=Gio.ApplicationFlags.HANDLES_OPEN)
+        self.state = load_state()
+        self.book = None
+        self.cur = 0
+        self.side = 0  # yan yana taranmış iki sayfalık PDF sayfasında: 0 sol, 1 sağ yarı
+        self.mode = "sayfa"
+        self.zoom = 1.0
+        self.select_mode = False
+        self.sel = None
+        self.hits = []
+        self.search_job = None
+        self.render_cache = {}
+        self._slider_lock = False
+        self._thumb_queue = []
+        self._phone_thumbs = []
+        self._phone_worker = False
+        self._busy = False
+        self._touches = set()
+        self._multi = False
+        self._press = None
+        self._pinch_zoom = None
+
+    def do_activate(self):
+        if not getattr(self, "win", None):
+            self.build()
+        self.win.present()
+
+    def do_open(self, files, n, hint):
+        self.do_activate()
+        for f in files:
+            p = f.get_path()
+            if p and p.lower().endswith(EXTS):
+                self.add_to_library([p])
+                self.open_path(p)
+                break
+
+    def build(self):
+        Gtk.Settings.get_default().set_property("gtk-enable-animations", False)
+        self.css = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), self.css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.apply_css()
+        self.win = Gtk.ApplicationWindow(application=self, title=APP)
+        self.win.set_default_size(540, 1000)
+        self.stack = Gtk.Stack()
+        self.win.set_child(self.stack)
+        self.stack.add_named(self.build_library(), "kitaplik")
+        self.stack.add_named(self.build_reader(), "okuyucu")
+        self.stack.add_named(self.build_marks(), "imler")
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.on_key)
+        self.win.add_controller(keys)
+        self.win.connect("close-request", lambda *a: (self.save_position(), False)[1])
+        self.refresh_library()
+        self.sync_phone()
+
+    def apply_css(self):
+        bg, fg, muted, _, _ = THEMES[self.state["theme"]]
+        fs, font = self.state["font_size"], self.state["font"]
+        css = f"""
+        window, .bg {{ background: {bg}; color: {fg}; }}
+        * {{ box-shadow: none; text-shadow: none; -gtk-icon-shadow: none; }}
+        .bar {{ background: {bg}; border-bottom: 1px solid alpha({fg}, 0.25); padding: 4px; }}
+        .bar.bottom {{ border-top: 1px solid alpha({fg}, 0.25); border-bottom: none; }}
+        button {{ background: transparent; color: {fg}; border: 1px solid alpha({fg}, 0.35);
+                  border-radius: 6px; min-height: 40px; min-width: 40px; padding: 0 8px; font-size: 15px; }}
+        button:checked, button:checked label {{ background: {fg}; color: {bg}; }}
+        label {{ color: {fg}; }}
+        .muted {{ color: {muted}; }}
+        .title {{ font-weight: bold; font-size: 17px; }}
+        .section {{ font-weight: bold; font-size: 14px; color: {muted}; margin: 10px 10px 0 10px; }}
+        .card {{ border: 1px solid alpha({fg}, 0.25); border-radius: 6px; padding: 8px; }}
+        .card label {{ font-size: 13px; }}
+        .cover {{ border: 1px solid alpha({fg}, 0.25); border-radius: 4px; min-height: 170px; }}
+        .covertitle {{ font-family: "{font}"; font-size: 14px; font-weight: 600; color: {fg}; padding: 6px; }}
+        .badge {{ font-size: 10px; font-weight: bold; color: {fg}; background: {bg}; border: 1px solid {fg};
+                  border-radius: 3px; padding: 0 3px; margin: 4px; }}
+        textview.reflow, textview.reflow text {{ background: {bg}; color: {fg};
+                  font-family: "{font}"; font-size: {fs}px; }}
+        textview.reflow text selection {{ background: alpha({fg}, 0.25); color: {fg}; }}
+        textview.note, textview.note text {{ background: {bg}; color: {fg}; font-size: 16px; }}
+        entry {{ background: {bg}; color: {fg}; border: 1px solid alpha({fg}, 0.35); min-height: 40px; }}
+        scale trough {{ background: alpha({fg}, 0.2); min-height: 4px; }}
+        scale highlight {{ background: {fg}; }}
+        scale slider {{ background: {bg}; border: 2px solid {fg}; min-width: 22px; min-height: 22px; }}
+        list, row {{ background: {bg}; color: {fg}; }}
+        row {{ padding: 10px 6px; border-bottom: 1px solid alpha({fg}, 0.12); }}
+        popover contents {{ background: {bg}; }}
+        """
+        self.css.load_from_string(css)
+
+    # ---------- kitaplık ----------
+    def build_library(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        box.add_css_class("bg")
+        bar = Gtk.Box(spacing=6)
+        bar.add_css_class("bar")
+        t = Gtk.Label(label=APP, xalign=0, hexpand=True)
+        t.add_css_class("title")
+        bar.append(t)
+        b = Gtk.Button(label="＋ Aç", tooltip_text="Telefondan kitap seç")
+        b.connect("clicked", self.on_pick)
+        bar.append(b)
+        b = Gtk.Button(label="⟳", tooltip_text="Telefondaki klasörleri yenile")
+        b.connect("clicked", lambda *_: self.sync_phone(force=True))
+        bar.append(b)
+        self.lib_theme_btn = Gtk.Button(label=THEME_ICONS[self.state["theme"]], tooltip_text="Tema")
+        self.lib_theme_btn.connect("clicked", self.on_theme)
+        bar.append(self.lib_theme_btn)
+        box.append(bar)
+        self.lib_status = Gtk.Label(label="", xalign=0, wrap=True)
+        self.lib_status.add_css_class("muted")
+        self.lib_status.set_margin_start(10); self.lib_status.set_margin_end(10)
+        box.append(self.lib_status)
+        sc = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.lib_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        sc.set_child(self.lib_box)
+        box.append(sc)
+        return box
+
+    def new_flow(self):
+        f = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True,
+                        max_children_per_line=6, min_children_per_line=4, row_spacing=10, column_spacing=10)
+        f.set_margin_start(10); f.set_margin_end(10); f.set_margin_top(8); f.set_margin_bottom(8)
+        f.set_valign(Gtk.Align.START)
+        return f
+
+    def thumb(self, path):
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        key = hashlib.sha1(f"{path}|{st.st_mtime}|{st.st_size}".encode()).hexdigest()
+        png = os.path.join(THUMBS, key + ".png")
+        bad = png + ".yok"
+        if os.path.exists(png):
+            return png
+        if os.path.exists(bad):
+            return None
+        try:
+            os.makedirs(THUMBS, exist_ok=True)
+            open_book(path).cover_png(png)
+            return png
+        except Exception as e:
+            open(bad, "w").close()
+            log(f"kapak {os.path.basename(path)}: {e}")
+            return None
+
+    def cover_widget(self, title, kind):
+        """Kapak: soluk resim (yüklenince), üstünde okunur kitap adı, köşede PDF/EPUB."""
+        ov = Gtk.Overlay()
+        ov.add_css_class("cover")
+        ov.set_size_request(-1, 170)
+        pic = Gtk.Picture(can_shrink=True)
+        pic.set_content_fit(Gtk.ContentFit.COVER)
+        pic.set_opacity(0.3)
+        ov.set_child(pic)
+        lbl = Gtk.Label(label=title, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, lines=6, ellipsize=3,
+                        max_width_chars=8, width_chars=8, justify=Gtk.Justification.CENTER,
+                        halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        lbl.add_css_class("covertitle")
+        ov.add_overlay(lbl)
+        badge = Gtk.Label(label=kind.upper(), halign=Gtk.Align.END, valign=Gtk.Align.START)
+        badge.add_css_class("badge")
+        ov.add_overlay(badge)
+        return ov, pic
+
+    def make_card(self, title, kind, info_text, on_tap, on_long=None, cover=None):
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        card.add_css_class("card")
+        ov, pic = self.cover_widget(title, kind)
+        card.append(ov)
+        if cover:
+            self._thumb_queue.append((cover, pic))
+        info = Gtk.Label(label=info_text, ellipsize=3, max_width_chars=10, width_chars=10)
+        info.add_css_class("muted")
+        card.append(info)
+        click = Gtk.GestureClick()
+        click.connect("released", lambda *a: on_tap())
+        card.add_controller(click)
+        if on_long:
+            lp = Gtk.GestureLongPress()
+            lp.connect("pressed", lambda g, x, y: on_long(card))
+            card.add_controller(lp)
+        return card
+
+    def local_for(self, item):
+        return os.path.join(LIB, item["folder"], item["name"])
+
+    def refresh_library(self):
+        while (c := self.lib_box.get_first_child()):
+            self.lib_box.remove(c)
+        self._thumb_queue = []
+        self._phone_thumbs = []
+        books = self.state["books"]
+        # Okuduğun kitaplar (en son açılan önce)
+        opened = sorted(((p, b) for p, b in books.items() if b.get("last")), key=lambda kv: -kv[1]["last"])
+        local_set = set(books)
+        phone = [it for it in self.state["phone"] if self.local_for(it) not in local_set or not books[self.local_for(it)].get("last")]
+        added = sorted(((p, b) for p, b in books.items() if not b.get("last")), key=lambda kv: kv[1].get("title", "").lower())
+        phone_paths = {self.local_for(it) for it in self.state["phone"]}
+        added = [(p, b) for p, b in added if p not in phone_paths]
+
+        def section(title, items):
+            if not items:
+                return
+            l = Gtk.Label(label=title, xalign=0)
+            l.add_css_class("section")
+            self.lib_box.append(l)
+            f = self.new_flow()
+            for w in items:
+                f.append(w)
+            self.lib_box.append(f)
+
+        cards = []
+        for p, b in opened:
+            n = b.get("pages") or 0
+            pg = b.get("page", 0) + 1
+            pct = int(b.get("pct", pg * 100 / n if n else 0))
+            exists = os.path.exists(p)
+            cards.append(self.make_card(b.get("title") or os.path.basename(p), kind_of(p),
+                                        f"%{pct}" + (f" · s.{pg}/{n}" if b.get("kind", "pdf") == "pdf" else "") if exists else "dosya yok",
+                                        lambda p=p: self.open_path(p), lambda w, p=p: self.book_menu(p, w),
+                                        ("yerel", p) if exists else None))
+        section("Okuduklarım", cards)
+        cards = []
+        for it in sorted(phone, key=lambda i: i["name"].lower()):
+            lp = self.local_for(it)
+            ready = os.path.exists(lp) and os.path.getsize(lp) == it["size"]
+            title = os.path.splitext(it["name"])[0].strip()
+            cards.append(self.make_card(title, kind_of(it["name"]), ("✓ " if ready else "") + human(it["size"]),
+                                        lambda it=it: self.open_phone(it), None,
+                                        ("yerel", lp) if ready else ("tel", it)))
+        folders = sorted({it["folder"] for it in self.state["phone"]})
+        section("Telefonda: " + ", ".join(folders) if folders else "Telefonda", cards)
+        cards = []
+        for p, b in added:
+            cards.append(self.make_card(b.get("title") or os.path.basename(p), kind_of(p), "yeni",
+                                        lambda p=p: self.open_path(p), lambda w, p=p: self.book_menu(p, w),
+                                        ("yerel", p) if os.path.exists(p) else None))
+        section("Eklenenler", cards)
+        if not self.lib_box.get_first_child():
+            self.lib_status.set_text("Henüz kitap yok. \"＋ Aç\" ile telefondan bir PDF ya da EPUB seç. "
+                                     "Launcher ayarlarında (izinler) bir klasöre izin verirsen içindeki kitaplar burada kendiliğinden görünür.")
+        GLib.idle_add(self._next_thumb)
+
+    def _next_thumb(self):
+        """Kapakları sırayla, arayüzü bekletmeden yükler. Telefondaki (kopyalanmamış) kitapların kapağı
+        için kitap bir kez geçici olarak kopyalanır, kapak çizilip saklanır, geçici kopya silinir."""
+        while self._thumb_queue:
+            (src, arg), pic = self._thumb_queue.pop(0)
+            if src == "yerel":
+                png = self.thumb(arg)
+                if png:
+                    pic.set_filename(png)
+                return bool(self._thumb_queue)
+            png = self.phone_thumb_path(arg)
+            if os.path.exists(png):
+                pic.set_filename(png)
+                continue
+            if not os.path.exists(png + ".yok") and arg["size"] <= 120 * 1048576:
+                self._phone_thumbs.append((arg, pic))
+        if self._phone_thumbs and not self._phone_worker:
+            self._phone_worker = True
+            threading.Thread(target=self.phone_thumb_worker, daemon=True).start()
+        return False
+
+    def phone_thumb_path(self, it):
+        key = f"tel|{it['folder']}|{it['name']}|{it['size']}|{it.get('modified')}"
+        return os.path.join(THUMBS, hashlib.sha1(key.encode()).hexdigest() + ".png")
+
+    def phone_thumb_worker(self):
+        tmp = os.path.join(DATA, "gecici")
+        os.makedirs(tmp, exist_ok=True)
+        os.makedirs(THUMBS, exist_ok=True)
+        while self._phone_thumbs:
+            it, pic = self._phone_thumbs.pop(0)
+            png = self.phone_thumb_path(it)
+            if os.path.exists(png):
+                GLib.idle_add(pic.set_filename, png)
+                continue
+            f = os.path.join(tmp, it["name"])
+            try:
+                subprocess.run(["omalauncher", "get", f"{it['folder']}/{it['name']}", tmp],
+                               capture_output=True, timeout=600)
+                open_book(f).cover_png(png)
+                GLib.idle_add(pic.set_filename, png)
+            except Exception as e:
+                open(png + ".yok", "w").close()
+                log(f"telefon kapağı {it['name']}: {e}")
+            finally:
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+        self._phone_worker = False
+
+    def sync_phone(self, force=False):
+        """Launcher'a izin verilmiş telefon klasörlerindeki PDF ve EPUB'ları listeler (kopyalamaz)."""
+        if self._busy and not force:
+            return
+        self.lib_status.set_text("Telefondaki klasörlere bakılıyor…")
+
+        def run():
+            items, err = [], ""
+            try:
+                folders = json.loads(subprocess.run(["omalauncher", "folders"], capture_output=True, text=True,
+                                                    timeout=30).stdout or "[]")
+                for f in folders:
+                    name = f.get("name")
+                    out = subprocess.run(["omalauncher", "ls", name], capture_output=True, text=True, timeout=60).stdout
+                    for e in json.loads(out or "[]"):
+                        if not e.get("dir") and e.get("name", "").lower().endswith(EXTS):
+                            items.append({"folder": name, "name": e["name"], "size": e.get("size", 0),
+                                          "modified": e.get("modified", 0)})
+            except Exception as e:
+                err = str(e)
+                log(f"klasörler: {e}")
+            GLib.idle_add(self.phone_synced, items, err)
+        threading.Thread(target=run, daemon=True).start()
+
+    def phone_synced(self, items, err):
+        if err:
+            self.lib_status.set_text(f"Telefondaki klasörler okunamadı ({err}).")
+        else:
+            self.lib_status.set_text("")
+            if items != self.state["phone"]:
+                self.state["phone"] = items
+                save_state(self.state)
+                if self.stack.get_visible_child_name() == "kitaplik":
+                    self.refresh_library()
+        return False
+
+    def open_phone(self, it):
+        lp = self.local_for(it)
+        if os.path.exists(lp) and os.path.getsize(lp) == it["size"]:
+            self.open_path(lp)
+            return
+        if self._busy:
+            return
+        self._busy = True
+        self.lib_status.set_text(f"Hazırlanıyor: {it['name'].strip()} ({human(it['size'])})… büyük kitaplarda biraz sürer.")
+
+        def run():
+            err = ""
+            try:
+                os.makedirs(os.path.dirname(lp), exist_ok=True)
+                r = subprocess.run(["omalauncher", "get", f"{it['folder']}/{it['name']}", os.path.dirname(lp)],
+                                   capture_output=True, text=True, timeout=1800)
+                err = r.stderr.strip()
+            except Exception as e:
+                err = str(e)
+            GLib.idle_add(self.phone_ready, it, lp, err)
+        threading.Thread(target=run, daemon=True).start()
+
+    def phone_ready(self, it, lp, err):
+        self._busy = False
+        if os.path.exists(lp):
+            self.lib_status.set_text("")
+            self.add_to_library([lp], refresh=False)
+            self.open_path(lp)
+        else:
+            self.lib_status.set_text(f"Kopyalanamadı: {it['name'].strip()} {err}")
+            log(f"get {it['name']}: {err}")
+        return False
+
+    def book_menu(self, path, widget):
+        pop = Gtk.Popover()
+        pop.set_parent(widget)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        acts = [("Paylaş", lambda: self.share(path))]
+        if path.startswith(LIB + os.sep):
+            acts.append(("Kopyayı sil (yer açar)", lambda: self.remove_book(path, delete=True)))
+        acts.append(("Listeden çıkar", lambda: self.remove_book(path)))
+        for label, fn in acts:
+            b = Gtk.Button(label=label)
+            b.connect("clicked", lambda _b, f=fn: (pop.popdown(), f()))
+            box.append(b)
+        pop.set_child(box)
+        pop.popup()
+
+    def remove_book(self, path, delete=False):
+        if delete:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            b = self.state["books"].get(path)
+            if b:
+                b["last"] = b.get("last") or 0  # okuma yeri kalsın; yeniden açınca kaldığın yerden
+        else:
+            self.state["books"].pop(path, None)
+        save_state(self.state)
+        self.refresh_library()
+
+    def add_to_library(self, paths, refresh=True):
+        added = 0
+        for p in paths:
+            p = os.path.abspath(p)
+            if p in self.state["books"] or not p.lower().endswith(EXTS):
+                continue
+            try:
+                bk = open_book(p)
+            except Exception as e:
+                log(f"açılamadı {p}: {e}")
+                continue
+            self.state["books"][p] = {"title": bk.title, "pages": bk.n, "page": 0, "kind": bk.kind,
+                                      "mode": "metin" if bk.kind == "epub" else "sayfa", "marks": {}, "last": 0}
+            added += 1
+        save_state(self.state)
+        if refresh:
+            self.refresh_library()
+        return added
+
+    def on_pick(self, *_):
+        self.lib_status.set_text("Telefonda dosya seçiciyi açtım…")
+        dest = os.path.join(LIB, "Seçilenler")
+        os.makedirs(dest, exist_ok=True)
+
+        def snapshot():
+            snap = {}
+            for e in os.scandir(dest):
+                if e.is_file() and e.name.lower().endswith(EXTS):
+                    st = e.stat()
+                    snap[e.path] = (st.st_mtime, st.st_size)
+            return snap
+
+        def run():
+            before = snapshot()
+            out, err = "", ""
+            try:
+                r = subprocess.run(["omalauncher", "pick", dest], capture_output=True, text=True, timeout=900)
+                out, err = r.stdout, r.stderr.strip()
+            except Exception as e:
+                err = str(e)
+            paths = []
+            for l in out.split("\n"):
+                l = l.rstrip("\r")
+                if l.strip():
+                    p = l if os.path.exists(l) else l.strip()
+                    if p.lower().endswith(EXTS) and os.path.exists(p):
+                        paths.append(p)
+            if not paths:
+                # Launcher yolları her zaman yazmıyor: klasöre yeni gelenleri bul, kopyalama bitene kadar bekle.
+                last = prev = None
+                for _ in range(40):
+                    now = snapshot()
+                    new = sorted((p for p, v in now.items() if before.get(p) != v), key=lambda p: -now[p][0])
+                    if new and new == last and all(now[p] == prev[p] for p in new):
+                        paths = new
+                        break
+                    last, prev = new, now
+                    time.sleep(0.5)
+                else:
+                    paths = last or []
+            log(f"pick: {len(paths)} kitap; {err}")
+            GLib.idle_add(self.picked, paths, err)
+        threading.Thread(target=run, daemon=True).start()
+
+    def picked(self, paths, err=""):
+        if not paths:
+            self.lib_status.set_text("Kitap seçilmedi." + (f" ({err})" if err else ""))
+            return False
+        self.add_to_library(paths, refresh=False)
+        self.lib_status.set_text("")
+        self.open_path(os.path.abspath(paths[0]))
+        return False
+
+    # ---------- okuyucu ----------
+    def build_reader(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        box.add_css_class("bg")
+        self.topbar = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.NONE, reveal_child=True)
+        top = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        top.add_css_class("bar")
+        r1 = Gtk.Box(spacing=4)
+        b = Gtk.Button(label="‹ Kitaplık"); b.connect("clicked", self.back_to_library); r1.append(b)
+        self.title_lbl = Gtk.Label(xalign=0, hexpand=True, ellipsize=3)
+        self.title_lbl.add_css_class("title")
+        r1.append(self.title_lbl)
+        self.mark_btn = Gtk.ToggleButton(label="☆", tooltip_text="Yer imi")
+        self.mark_handler = self.mark_btn.connect("toggled", self.on_mark_toggle)
+        r1.append(self.mark_btn)
+        b = Gtk.Button(label="☰", tooltip_text="Yer imleri, içindekiler"); b.connect("clicked", self.show_marks); r1.append(b)
+        top.append(r1)
+        r2 = Gtk.Box(spacing=4)
+        self.mode_btn = Gtk.Button(label="Metin"); self.mode_btn.connect("clicked", self.toggle_mode); r2.append(self.mode_btn)
+        b = Gtk.Button(label="A−"); b.connect("clicked", lambda *_: self.size(-1)); r2.append(b)
+        b = Gtk.Button(label="A+"); b.connect("clicked", lambda *_: self.size(+1)); r2.append(b)
+        self.theme_btn = Gtk.Button(label=THEME_ICONS[self.state["theme"]], tooltip_text="Tema")
+        self.theme_btn.connect("clicked", self.on_theme); r2.append(self.theme_btn)
+        b = Gtk.Button(label="Ara"); b.connect("clicked", self.toggle_search); r2.append(b)
+        r2.append(Gtk.Box(hexpand=True))
+        more = Gtk.Button(label="⋯")
+        pop = Gtk.Popover()
+        pop.set_parent(more)
+        more.connect("clicked", lambda *_: pop.popup())
+        pv = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.sel_btn = Gtk.ToggleButton(label="Seç"); self.sel_btn.connect("toggled", self.on_select_toggle); pv.append(self.sel_btn)
+        b = Gtk.Button(label="Kopyala"); b.connect("clicked", lambda *_: (pop.popdown(), self.copy())); pv.append(b)
+        self.split_btn = Gtk.ToggleButton(label="Çift sayfayı böl", active=True)
+        self.split_handler = self.split_btn.connect("toggled", self.on_split_toggle); pv.append(self.split_btn)
+        b = Gtk.Button(label="Paylaş"); b.connect("clicked", lambda *_: (pop.popdown(), self.book and self.share(self.book.path))); pv.append(b)
+        pop.set_child(pv)
+        r2.append(more)
+        top.append(r2)
+        self.search_row = Gtk.Box(spacing=4, visible=False)
+        self.search_entry = Gtk.Entry(hexpand=True, placeholder_text="kitapta ara")
+        self.search_entry.connect("activate", lambda *_: self.search(new=True))
+        self.search_row.append(self.search_entry)
+        b = Gtk.Button(label="Sonraki"); b.connect("clicked", lambda *_: self.search(new=False)); self.search_row.append(b)
+        b = Gtk.Button(label="✕"); b.connect("clicked", self.toggle_search); self.search_row.append(b)
+        top.append(self.search_row)
+        self.status = Gtk.Label(xalign=0, visible=False, wrap=True)
+        self.status.add_css_class("muted")
+        top.append(self.status)
+        self.topbar.set_child(top)
+        box.append(self.topbar)
+
+        self.view = Gtk.Stack(vexpand=True)
+        self.scroller = Gtk.ScrolledWindow()
+        self.area = Gtk.DrawingArea()
+        self.area.set_draw_func(self.draw_page)
+        self.scroller.set_child(self.area)
+        drag = Gtk.GestureDrag()
+        drag.connect("drag-begin", self.sel_begin)
+        drag.connect("drag-update", self.sel_update)
+        drag.connect("drag-end", self.sel_end)
+        self.area.add_controller(drag)
+        self.view.add_named(self.scroller, "sayfa")
+
+        self.tscroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.tv = Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        self.tv.add_css_class("reflow")
+        self.tv.set_left_margin(22); self.tv.set_right_margin(22)
+        self.tv.set_top_margin(18); self.tv.set_bottom_margin(60)
+        self.tv.set_pixels_below_lines(10)
+        self.tv.set_pixels_inside_wrap(3)
+        buf = self.tv.get_buffer()
+        self.hit_tag = buf.create_tag("hit", underline=4, weight=700)
+        buf.create_tag("h1", weight=700, scale=1.45, pixels_above_lines=14, pixels_below_lines=12)
+        buf.create_tag("h2", weight=700, scale=1.25, pixels_above_lines=10, pixels_below_lines=10)
+        buf.create_tag("h3", weight=700, scale=1.1)
+        buf.create_tag("b", weight=700)
+        buf.create_tag("i", style=Pango.Style.ITALIC)
+        buf.create_tag("quote", left_margin=44, right_margin=30, style=Pango.Style.ITALIC)
+        buf.create_tag("small", scale=0.8, rise=4000)
+        self.tscroll.set_child(self.tv)
+        self.view.add_named(self.tscroll, "metin")
+        # Parmakla yana kaydırma sayfa çevirir, metinde kenara dokunma da; kaydırma alanları hareketi
+        # yutmasın diye olaylar onlardan önce (CAPTURE) okunur, ama engellenmez: dikey kaydırma ve
+        # basılı tutup yazı seçme olduğu gibi çalışır.
+        tap = Gtk.GestureClick()
+        tap.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        tap.connect("released", self.on_tap)
+        self.view.add_controller(tap)
+        sw = Gtk.GestureDrag()
+        sw.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        sw.connect("drag-begin", self.swipe_begin)
+        sw.connect("drag-update", self.swipe_update)
+        sw.connect("drag-end", self.swipe_end)
+        self.view.add_controller(sw)
+        # Seç kapalıyken metin dokunmaları kaydırma alanına gitsin (çevirme, kaydırma); Seç açıkken yazı seçilir.
+        self.tv.set_can_target(False)
+        zoom = Gtk.GestureZoom()
+        zoom.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        zoom.connect("begin", self.pinch_begin)
+        zoom.connect("scale-changed", self.pinch_change)
+        zoom.connect("end", self.pinch_end)
+        zoom.connect("cancel", self.pinch_end)
+        self.view.add_controller(zoom)
+        box.append(self.view)
+
+        bot = Gtk.Box(spacing=6)
+        bot.add_css_class("bar"); bot.add_css_class("bottom")
+        b = Gtk.Button(label="‹"); b.connect("clicked", lambda *_: self.turn(-1)); bot.append(b)
+        self.slider = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 1, 2, 1)
+        self.slider.set_draw_value(False)
+        self.slider.set_hexpand(True)
+        self.slider.connect("value-changed", self.on_slider)
+        bot.append(self.slider)
+        self.page_lbl = Gtk.Label(label="")
+        bot.append(self.page_lbl)
+        b = Gtk.Button(label="›"); b.connect("clicked", lambda *_: self.turn(+1)); bot.append(b)
+        self.botbar = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.NONE, reveal_child=True)
+        self.botbar.set_child(bot)
+        box.append(self.botbar)
+        return box
+
+    def open_path(self, path):
+        try:
+            self.book = open_book(path)
+        except Exception as e:
+            self.lib_status.set_text(f"Açılamadı: {os.path.basename(path)} ({e})")
+            log(f"açılamadı {path}: {e}")
+            return
+        info = self.state["books"].setdefault(path, {"marks": {}})
+        info.update(title=self.book.title, pages=self.book.n, kind=self.book.kind, last=time.time())
+        info.setdefault("marks", {})
+        self.mode = "metin" if self.book.kind == "epub" else info.get("mode", "sayfa")
+        self.mode_btn.set_visible(self.book.kind == "pdf")
+        self.zoom = 1.0
+        self.render_cache.clear()
+        self.hits = []
+        self.title_lbl.set_text(self.book.title)
+        self._slider_lock = True
+        self.slider.set_range(1, max(2, self.book.n))
+        self._slider_lock = False
+        self.stack.set_visible_child_name("okuyucu")
+        self.show_page(min(info.get("page", 0), self.book.n - 1), frac=info.get("frac", 0))
+        save_state(self.state)
+
+    def info(self):
+        return self.state["books"][self.book.path]
+
+    def frac(self):
+        a = self.tscroll.get_vadjustment()
+        span = a.get_upper() - a.get_page_size()
+        return a.get_value() / span if span > 0 else 0
+
+    def save_position(self):
+        if self.book:
+            i = self.info()
+            i["page"], i["mode"], i["last"] = self.cur, self.mode, time.time()
+            if self.mode == "metin":
+                i["frac"] = round(self.frac(), 4)
+            if self.book.kind == "epub":
+                i["pct"] = int((self.cur + (i.get("frac") or 0)) * 100 / self.book.n)
+            else:
+                i.pop("pct", None)
+            save_state(self.state)
+
+    def back_to_library(self, *_):
+        self.save_position()
+        self.cancel_search()
+        self.stack.set_visible_child_name("kitaplik")
+        self.refresh_library()
+
+    def show_page(self, i, keep_hits=False, frac=0.0, side=0):
+        if not self.book:
+            return
+        self.cur = max(0, min(self.book.n - 1, i))
+        self.side = side if self.split_here() else 0
+        if not keep_hits:
+            self.hits = []
+        self.sel = None
+        epub = self.book.kind == "epub"
+        half = (" sol", " sağ")[self.side] if self.mode == "sayfa" and self.split_here() else ""
+        self.page_lbl.set_text(f"{'böl. ' if epub else ''}{self.cur + 1}{half}/{self.book.n}")
+        self._slider_lock = True
+        self.slider.set_value(self.cur + 1)
+        self._slider_lock = False
+        self.split_btn.handler_block(self.split_handler)
+        self.split_btn.set_active(self.info().get("split", True))
+        self.split_btn.handler_unblock(self.split_handler)
+        self.mark_btn.handler_block(self.mark_handler)
+        self.mark_btn.set_active(str(self.cur) in self.info()["marks"])
+        self.mark_btn.set_label("★" if self.mark_btn.get_active() else "☆")
+        self.mark_btn.handler_unblock(self.mark_handler)
+        self.mode_btn.set_label("Sayfa" if self.mode == "metin" else "Metin")
+        self.view.set_visible_child_name(self.mode)
+        if self.mode == "metin":
+            self.fill_text()
+            adj = self.tscroll.get_vadjustment()
+
+            def place():
+                span = adj.get_upper() - adj.get_page_size()
+                adj.set_value(max(0, span * frac) if frac != -1 else max(0, span))
+                return False
+            GLib.timeout_add(60, place)
+        else:
+            self.area.queue_draw()
+            GLib.idle_add(lambda: self.scroller.get_vadjustment().set_value(0))
+        self.info()["page"] = self.cur
+        GLib.timeout_add(1500, self._save_later, self.cur)
+
+    def _save_later(self, page):
+        if self.book and self.cur == page:
+            self.save_position()
+        return False
+
+    def split_here(self, i=None):
+        """Bu PDF sayfası yan yana iki kitap sayfası mı (yatay tarama) ve bölme açık mı."""
+        if not self.book or self.book.kind != "pdf" or not self.info().get("split", True):
+            return False
+        pw, ph = self.book.page(self.cur if i is None else i).get_size()
+        return pw > ph * 1.15
+
+    def turn(self, d):
+        if not self.book:
+            return
+        if self.mode == "sayfa" and self.split_here():
+            if d > 0 and self.side == 0 or d < 0 and self.side == 1:
+                self.show_page(self.cur, side=self.side + d)
+                return
+        nxt = self.cur + d
+        if 0 <= nxt < self.book.n:
+            self.show_page(nxt, side=0 if d > 0 else 1)
+
+    def on_split_toggle(self, b):
+        if self.book:
+            self.info()["split"] = b.get_active()
+            save_state(self.state)
+            self.render_cache.clear()
+            self.show_page(self.cur)
+
+    def screen(self, d):
+        """Metin görünümünde bir ekran ileri/geri; bölüm/sayfa sonunda bir sonrakine geçer."""
+        a = self.tscroll.get_vadjustment()
+        step = a.get_page_size() * 0.92
+        top, bottom = a.get_lower(), a.get_upper() - a.get_page_size()
+        if d > 0:
+            if a.get_value() >= bottom - 2:
+                if self.cur < self.book.n - 1:
+                    self.show_page(self.cur + 1, frac=0)
+            else:
+                a.set_value(min(bottom, a.get_value() + step))
+        else:
+            if a.get_value() <= top + 2:
+                if self.cur > 0:
+                    self.show_page(self.cur - 1, frac=-1)
+            else:
+                a.set_value(max(top, a.get_value() - step))
+
+    def on_slider(self, s):
+        if not self._slider_lock and self.book:
+            v = int(round(s.get_value())) - 1
+            if v != self.cur:
+                self.show_page(v)
+
+    # ----- PDF sayfa görünümü -----
+    def layout(self, zoom=None):
+        pg = self.book.page(self.cur)
+        pw, ph = pg.get_size()
+        avail = max(100, self.scroller.get_width() - 12)
+        w = avail * (zoom or self.zoom)
+        sc = w / (pw / 2 if self.split_here() else pw)
+        return pg, pw, ph, sc, w, ph * sc
+
+    def rendered(self, pg, sc, w, h):
+        sf = self.area.get_scale_factor()
+        if w * h * sf * sf > 8e6:
+            sf = (8e6 / (w * h)) ** 0.5
+        key = (self.cur, int(w), round(sf, 3), self.state["theme"])
+        s = self.render_cache.get(key)
+        if s:
+            return s
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, int(w * sf), int(h * sf))
+        cr = cairo.Context(surf)
+        cr.set_source_rgb(1, 1, 1); cr.paint()
+        cr.scale(sc * sf, sc * sf)
+        pg.render(cr)
+        cr.identity_matrix()
+        _, _, _, mul, invert = THEMES[self.state["theme"]]
+        if invert:
+            cr.set_operator(cairo.OPERATOR_DIFFERENCE)
+            cr.set_source_rgb(1, 1, 1); cr.paint()
+        cr.set_operator(cairo.OPERATOR_MULTIPLY)
+        cr.set_source_rgb(*mul); cr.paint()
+        surf.set_device_scale(sf, sf)
+        if len(self.render_cache) > 2:
+            self.render_cache.pop(next(iter(self.render_cache)))
+        self.render_cache[key] = surf
+        return surf
+
+    def draw_page(self, area, cr, aw, ah):
+        if not self.book or self.book.kind != "pdf":
+            return
+        pinching = self._pinch_zoom is not None and getattr(self, "_pinch_surf", None) is not None
+        z = self._pinch_zoom if pinching else self.zoom
+        pg, pw, ph, sc, w, h = self.layout(z)
+        want_h = int(h + 12)
+        want_w = int(w + 12) if z > 1 else 0
+        if area.get_content_height() != want_h or area.get_content_width() != want_w:
+            area.set_content_height(want_h)
+            area.set_content_width(want_w)
+        ox = max(6, (aw - w) / 2)
+        oy = 6
+        cr.rectangle(ox, oy, w, h)
+        cr.clip()  # iki sayfalık taramada yalnız bir yarı görünür
+        shift = self.side * w if self.split_here() else 0
+        if pinching:
+            r = w / self._pinch_w
+            cr.save(); cr.translate(ox, oy); cr.scale(r, r)
+            cr.set_source_surface(self._pinch_surf, -self.side * self._pinch_w if shift else 0, 0); cr.paint()
+            cr.restore()
+            return
+        ox -= shift
+        self.offset = (ox, oy, sc)
+        cr.set_source_surface(self.rendered(pg, sc, pw * sc, h), ox, oy)
+        cr.paint()
+        fg = THEMES[self.state["theme"]][1]
+        rgb = [int(fg[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        for (x1, y1, x2, y2) in self.hits:
+            cr.set_source_rgba(*rgb, 0.28)
+            cr.rectangle(ox + x1 * sc, oy + y1 * sc, (x2 - x1) * sc, (y2 - y1) * sc)
+            cr.fill()
+        if self.sel:
+            x1, y1, x2, y2 = self.sel
+            cr.set_source_rgba(*rgb, 0.18)
+            cr.rectangle(ox + min(x1, x2) * sc, oy + min(y1, y2) * sc, abs(x2 - x1) * sc, abs(y2 - y1) * sc)
+            cr.fill()
+
+    def tap_zone(self, x, width):
+        if x < width * 0.3:
+            return -1
+        if x > width * 0.7:
+            return 1
+        return 0
+
+    def toggle_bars(self):
+        show = not self.topbar.get_reveal_child()
+        self.topbar.set_reveal_child(show)
+        self.botbar.set_reveal_child(show)
+
+    def on_tap(self, g, n, x, y):
+        if self.select_mode or not self.book:
+            return
+        if n == 2 and self.mode == "sayfa":
+            # çift dokunma: 1x → 2x → 3x → 1x
+            self.zoom = 2.0 if self.zoom < 1.5 else 3.0 if self.zoom < 2.5 else 1.0
+            self.render_cache.clear(); self.area.queue_draw()
+            return
+        if n != 1:
+            return
+        z = self.tap_zone(x, self.view.get_width())
+        if z:
+            self.screen(z) if self.mode == "metin" else self.turn(z)
+        else:
+            self.toggle_bars()
+
+    def swipe_begin(self, g, x, y):
+        self._sw_claimed = False
+
+    def swipe_update(self, g, dx, dy):
+        if self._sw_claimed or self.select_mode or not self.book:
+            return
+        if self.mode == "sayfa" and self.zoom > 1.01:
+            return  # yakınlaştırılmış sayfada yana kaydırma sayfanın içinde gezdirir
+        if abs(dx) > 40 and abs(dx) > abs(dy) * 1.5:
+            # yatay hareket bizim: kaydırma alanı bunu dikey kaydırma sanmasın
+            g.set_state(Gtk.EventSequenceState.CLAIMED)
+            self._sw_claimed = True
+
+    def swipe_end(self, g, dx, dy):
+        if getattr(self, "_sw_claimed", False) and abs(dx) > 70:
+            d = 1 if dx < 0 else -1
+            self.screen(d) if self.mode == "metin" else self.turn(d)
+        self._sw_claimed = False
+
+    # ----- iki parmakla yakınlaştırma -----
+    def pinch_begin(self, g, seq):
+        if not self.book:
+            return
+        self._multi = True
+        if self.mode == "sayfa":
+            pg, pw, ph, sc, w, h = self.layout()
+            self._pinch_base = self.zoom
+            self._pinch_surf = self.rendered(pg, sc, pw * sc, h)
+            self._pinch_w = w
+            self._pinch_zoom = self.zoom
+        else:
+            self._pinch_base = self.state["font_size"]
+
+    def pinch_change(self, g, scale):
+        if not self.book or not hasattr(self, "_pinch_base"):
+            return
+        if self.mode == "sayfa":
+            self._pinch_zoom = max(1.0, min(4.0, self._pinch_base * scale))
+            self.area.queue_draw()
+        else:
+            fs = max(12, min(40, int(round(self._pinch_base * scale / 2)) * 2))
+            if fs != self.state["font_size"]:
+                self.state["font_size"] = fs
+                self.apply_css()
+
+    def pinch_end(self, g, seq):
+        if not self.book or not hasattr(self, "_pinch_base"):
+            return
+        if self.mode == "sayfa" and self._pinch_zoom:
+            old = self.zoom
+            new = self._pinch_zoom if self._pinch_zoom > 1.05 else 1.0
+            ok, cx, cy = g.get_bounding_box_center()
+            self.zoom = round(new, 2)
+            self._pinch_zoom = None
+            self._pinch_surf = None
+            self.render_cache.clear()
+            self.area.queue_draw()
+            ratio = self.zoom / old
+            ha, va = self.scroller.get_hadjustment(), self.scroller.get_vadjustment()
+            hv, vv = ha.get_value(), va.get_value()
+
+            def keep_center():
+                ha.set_value((hv + cx) * ratio - cx)
+                va.set_value((vv + cy) * ratio - cy)
+                return False
+            GLib.timeout_add(80, keep_center)
+        save_state(self.state)
+        del self._pinch_base
+
+    def on_select_toggle(self, b):
+        self.select_mode = b.get_active()
+        self.tv.set_can_target(self.select_mode)
+        if self.select_mode and self.mode == "metin":
+            self.note("Basılı tutup sürükleyerek seç, sonra ⋯ › Kopyala.")
+        elif self.select_mode:
+            self.note("Seçmek istediğin yazının üstünden parmağını çapraz sürükle; bırakınca kopyalanır.")
+        else:
+            self.note(None)
+            self.sel = None
+            self.area.queue_draw()
+
+    def to_page(self, x, y):
+        ox, oy, sc = getattr(self, "offset", (0, 0, 1))
+        return (x - ox) / sc, (y - oy) / sc
+
+    def sel_begin(self, g, x, y):
+        if self.select_mode and self.mode == "sayfa":
+            px, py = self.to_page(x, y)
+            self.sel = [px, py, px, py]
+            self._sel_start = (x, y)
+
+    def sel_update(self, g, dx, dy):
+        if self.select_mode and self.sel:
+            px, py = self.to_page(self._sel_start[0] + dx, self._sel_start[1] + dy)
+            self.sel[2], self.sel[3] = px, py
+            self.area.queue_draw()
+
+    def sel_end(self, g, dx, dy):
+        if self.select_mode and self.sel:
+            if self.selected_page_text():
+                self.copy()
+            else:
+                self.note("Burada seçilebilir yazı yok (taranmış sayfa olabilir).")
+
+    def selected_page_text(self):
+        if not self.sel or self.book.kind != "pdf":
+            return ""
+        x1, y1, x2, y2 = self.sel
+        r = Poppler.Rectangle()
+        r.x1, r.y1, r.x2, r.y2 = min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)
+        try:
+            return (self.book.page(self.cur).get_selected_text(Poppler.SelectionStyle.GLYPH, r) or "").strip()
+        except Exception:
+            return ""
+
+    # ----- metin görünümü -----
+    def fill_text(self):
+        buf = self.tv.get_buffer()
+        buf.set_text("")
+        if self.book.kind == "epub":
+            try:
+                p = HtmlToBuffer(buf, self.book, self.book.spine[self.cur], max(200, self.win.get_width() - 60))
+                p.feed(self.book.chapter(self.cur))
+                p.close()
+            except Exception as e:
+                log(f"epub bölüm {self.cur}: {e}")
+                buf.set_text(self.book.text(self.cur))
+            if buf.get_char_count() == 0:
+                buf.set_text("(Bu bölüm boş.)")
+        else:
+            body = reflow(self.book.text(self.cur))
+            buf.set_text(body if body.strip() else
+                         "(Bu sayfada okunabilir yazı yok; taranmış bir sayfa olabilir. \"Sayfa\" görünümüne geç.)")
+        q = self.search_entry.get_text().strip().lower()
+        if q and self.search_row.get_visible():
+            text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True).lower()
+            first = None
+            i = text.find(q)
+            while i >= 0:
+                s = buf.get_iter_at_offset(i)
+                buf.apply_tag(self.hit_tag, s, buf.get_iter_at_offset(i + len(q)))
+                first = first or s.get_offset()
+                i = text.find(q, i + 1)
+            if first is not None:
+                mark = buf.create_mark(None, buf.get_iter_at_offset(first), True)
+                GLib.timeout_add(120, lambda: (self.tv.scroll_to_mark(mark, 0.1, True, 0, 0.3), False)[1])
+
+    def toggle_mode(self, *_):
+        if not self.book or self.book.kind != "pdf":
+            return
+        self.mode = "metin" if self.mode == "sayfa" else "sayfa"
+        self.show_page(self.cur, keep_hits=True)
+        self.save_position()
+
+    def size(self, d):
+        if self.mode == "metin":
+            self.state["font_size"] = max(12, min(40, self.state["font_size"] + d * 2))
+            self.apply_css()
+        else:
+            self.zoom = max(1.0, min(3.0, round(self.zoom + d * 0.25, 2)))
+            self.render_cache.clear()
+            self.area.queue_draw()
+        save_state(self.state)
+
+    def on_theme(self, *_):
+        names = list(THEMES)
+        self.state["theme"] = names[(names.index(self.state["theme"]) + 1) % len(names)]
+        self.apply_css()
+        self.render_cache.clear()
+        if getattr(self, "area", None):
+            self.area.queue_draw()
+        save_state(self.state)
+        for b in (getattr(self, "theme_btn", None), getattr(self, "lib_theme_btn", None)):
+            if b:
+                b.set_label(THEME_ICONS[self.state["theme"]])
+
+    # ----- kopyala, paylaş -----
+    def copy(self, *_):
+        if not self.book:
+            return
+        if self.mode == "metin":
+            buf = self.tv.get_buffer()
+            b = buf.get_selection_bounds()
+            text = buf.get_text(b[0], b[1], False) if b else buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+            what = "seçili yazı" if b else ("bölümün" if self.book.kind == "epub" else "sayfanın") + " tüm yazısı"
+        else:
+            text = self.selected_page_text()
+            what = "seçili yazı"
+            if not text:
+                text = reflow(self.book.text(self.cur))
+                what = "sayfanın tüm yazısı"
+        if not text.strip():
+            self.note("Kopyalanacak yazı yok.")
+            return
+        Gdk.Display.get_default().get_clipboard().set(text)
+        self.note(f"Kopyalandı: {what} ({len(text)} karakter).")
+
+    def share(self, path):
+        subprocess.Popen(["omalauncher", "share", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def note(self, text):
+        self.status.set_visible(bool(text))
+        self.status.set_text(text or "")
+
+    # ----- arama -----
+    def toggle_search(self, *_):
+        show = not self.search_row.get_visible()
+        self.search_row.set_visible(show)
+        if show:
+            self.search_entry.grab_focus()
+        else:
+            self.cancel_search()
+            self.hits = []
+            self.note(None)
+            self.show_page(self.cur, frac=self.frac() if self.mode == "metin" else 0)
+
+    def cancel_search(self):
+        if self.search_job:
+            GLib.source_remove(self.search_job)
+            self.search_job = None
+
+    def search(self, new):
+        q = self.search_entry.get_text().strip()
+        if not q or not self.book:
+            return
+        self.cancel_search()
+        state = {"p": self.cur if new else self.cur + 1, "seen": 0}
+        ql = q.lower()
+
+        def step():
+            for _ in range(4):
+                if state["seen"] >= self.book.n:
+                    self.note(f"\"{q}\" bulunamadı.")
+                    self.search_job = None
+                    return False
+                p = state["p"] % self.book.n
+                if self.book.kind == "pdf":
+                    pg = self.book.page(p)
+                    rects = pg.find_text(q)
+                    count = len(rects)
+                    if rects:
+                        ph = pg.get_size()[1]
+                        self.hits = [(r.x1, ph - r.y2, r.x2, ph - r.y1) for r in rects]
+                else:
+                    count = self.book.text(p).lower().count(ql)
+                if count:
+                    self.show_page(p, keep_hits=True)
+                    where = "bölüm" if self.book.kind == "epub" else "s."
+                    self.note(f"\"{q}\": {where} {p + 1}, burada {count} sonuç.")
+                    self.search_job = None
+                    return False
+                state["p"] += 1
+                state["seen"] += 1
+            self.note(f"aranıyor… {state['p'] % self.book.n + 1}/{self.book.n}")
+            return True
+
+        self.search_job = GLib.idle_add(step)
+
+    # ----- yer imleri, notlar, içindekiler -----
+    def on_mark_toggle(self, b):
+        marks = self.info()["marks"]
+        k = str(self.cur)
+        b.set_label("★" if b.get_active() else "☆")
+        if b.get_active():
+            marks[k] = ""
+            save_state(self.state)
+            self.edit_note(self.cur)
+        else:
+            marks.pop(k, None)
+            save_state(self.state)
+            self.note("Yer imi kaldırıldı.")
+
+    def edit_note(self, page):
+        d = Gtk.Window(transient_for=self.win, modal=True, title="Not")
+        d.set_default_size(480, 360)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.add_css_class("bg")
+        for m in ("start", "end", "top", "bottom"):
+            getattr(box, f"set_margin_{m}")(12)
+        where = "Bölüm" if self.book.kind == "epub" else "Sayfa"
+        box.append(Gtk.Label(label=f"{where} {page + 1} için not (isteğe bağlı)", xalign=0))
+        tv = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, vexpand=True)
+        tv.add_css_class("note")
+        tv.get_buffer().set_text(self.info()["marks"].get(str(page), ""))
+        sc = Gtk.ScrolledWindow(vexpand=True)
+        sc.set_child(tv)
+        box.append(sc)
+        row = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+
+        def save(*_):
+            buf = tv.get_buffer()
+            self.info()["marks"][str(page)] = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False).strip()
+            save_state(self.state)
+            d.close()
+            self.note(f"Yer imi kaydedildi: {where.lower()} {page + 1}")
+        b = Gtk.Button(label="Kaydet"); b.connect("clicked", save); row.append(b)
+        box.append(row)
+        d.set_child(box)
+        d.present()
+        tv.grab_focus()
+
+    def build_marks(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        box.add_css_class("bg")
+        bar = Gtk.Box(spacing=6)
+        bar.add_css_class("bar")
+        b = Gtk.Button(label="‹ Geri")
+        b.connect("clicked", lambda *_: self.stack.set_visible_child_name("okuyucu"))
+        bar.append(b)
+        self.marks_tabs = {}
+        for name, label in (("imler", "Yer imleri"), ("icindekiler", "İçindekiler")):
+            t = Gtk.ToggleButton(label=label)
+            t.connect("toggled", lambda tb, n=name: tb.get_active() and self.fill_marks(n))
+            if self.marks_tabs:
+                t.set_group(next(iter(self.marks_tabs.values())))
+            self.marks_tabs[name] = t
+            bar.append(t)
+        box.append(bar)
+        sc = Gtk.ScrolledWindow(vexpand=True)
+        self.marks_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.marks_list.connect("row-activated", lambda lb, row: self.goto_from_list(row))
+        sc.set_child(self.marks_list)
+        box.append(sc)
+        return box
+
+    def show_marks(self, *_):
+        if not self.book:
+            return
+        self.save_position()
+        self.stack.set_visible_child_name("imler")
+        t = self.marks_tabs["imler"]
+        if t.get_active():
+            self.fill_marks("imler")
+        else:
+            t.set_active(True)
+
+    def add_row(self, text, page, sub=None, depth=0):
+        row = Gtk.ListBoxRow()
+        row.page = page
+        v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        v.set_margin_start(8 + depth * 16)
+        h = Gtk.Box(spacing=8)
+        h.append(Gtk.Label(label=text, xalign=0, hexpand=True, wrap=True))
+        pl = Gtk.Label(label=("böl. " if self.book.kind == "epub" else "s.") + str(page + 1))
+        pl.add_css_class("muted")
+        h.append(pl)
+        v.append(h)
+        if sub:
+            sl = Gtk.Label(label=sub, xalign=0, wrap=True)
+            sl.add_css_class("muted")
+            v.append(sl)
+        row.set_child(v)
+        self.marks_list.append(row)
+        return row
+
+    def fill_marks(self, which):
+        while (c := self.marks_list.get_first_child()):
+            self.marks_list.remove(c)
+        if which == "imler":
+            marks = self.info()["marks"]
+            if not marks:
+                self.marks_list.append(Gtk.Label(label="Henüz yer imi yok. Okurken ☆ düğmesine bas.", wrap=True))
+            where = "Bölüm" if self.book.kind == "epub" else "Sayfa"
+            for k in sorted(marks, key=int):
+                p = int(k)
+                row = self.add_row(f"{where} {p + 1}", p, marks[k] or None)
+                lp = Gtk.GestureLongPress()
+                lp.connect("pressed", lambda g, x, y, pp=p: self.edit_note(pp))
+                row.add_controller(lp)
+            hint = Gtk.Label(label="Dokun: oraya git · Basılı tut: notu düzenle", wrap=True)
+            hint.add_css_class("muted")
+            self.marks_list.append(hint)
+        else:
+            toc = self.book.toc()
+            for title, page, depth in toc:
+                self.add_row(title, page, depth=depth)
+            if not toc:
+                self.marks_list.append(Gtk.Label(label="Bu kitapta içindekiler bilgisi yok.", wrap=True))
+
+    def goto_from_list(self, row):
+        if hasattr(row, "page"):
+            self.stack.set_visible_child_name("okuyucu")
+            self.show_page(row.page)
+
+    # ----- klavye -----
+    def on_key(self, ctl, keyval, code, mods):
+        if self.stack.get_visible_child_name() != "okuyucu":
+            return False
+        if self.search_entry.has_focus():
+            return False
+        ctrl = mods & Gdk.ModifierType.CONTROL_MASK
+        k = Gdk.keyval_name(keyval)
+        if ctrl and k in ("f", "F"):
+            if not self.search_row.get_visible():
+                self.toggle_search()
+            self.search_entry.grab_focus()
+            return True
+        if ctrl and k in ("c", "C"):
+            self.copy(); return True
+        text = self.mode == "metin"
+        if k in ("Right", "Next", "space", "Page_Down"):
+            self.screen(+1) if text else self.turn(+1); return True
+        if k in ("Left", "Prior", "BackSpace", "Page_Up"):
+            self.screen(-1) if text else self.turn(-1); return True
+        if k in ("plus", "KP_Add", "equal"):
+            self.size(+1); return True
+        if k in ("minus", "KP_Subtract"):
+            self.size(-1); return True
+        if k == "Escape":
+            self.back_to_library(); return True
+        return False
+
+
+if __name__ == "__main__":
+    if "--version" in sys.argv:
+        print(VERSION); sys.exit(0)
+    sys.exit(Reader().run(sys.argv))
