@@ -23,11 +23,115 @@ gi.require_version("Poppler", "0.18")
 from gi.repository import Gtk, Gdk, GLib, Gio, Poppler, Pango
 import cairo
 
-VERSION = "2.1.1"
+VERSION = "2.2.0"
 # Telefonda (omalauncher içinde) mi: telefonun klasörleri, dosya seçicisi ve paylaşım menüsü yalnızca orada var.
 # Masaüstü Linux'ta onların yerine masaüstünün dosya seçicisi ve dosya yöneticisi kullanılır.
 PHONE = shutil.which("omalauncher") is not None
 APP = "Kitap Kurdu"
+
+
+def _lang():
+    # Arayüz dili: sistem dili Türkçeyse Türkçe, başka her dilde İngilizce. KITAP_KURDU_LANG=tr|en zorlar.
+    v = os.environ.get("KITAP_KURDU_LANG", "")
+    if v:
+        return "tr" if v.lower().startswith("tr") else "en"
+    for k in ("LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"):
+        v = os.environ.get(k, "")
+        if v and not v.startswith(("C", "POSIX")):
+            return "tr" if v.lower().startswith("tr") else "en"
+    # omalauncher Linux'a telefonun dilini değil yalnız saat dilimini verir (LANG=C.UTF-8): Türkiye saati Türkçe sayılır.
+    tz = os.environ.get("TZ", "")
+    if not tz:
+        try:
+            tz = os.path.realpath("/etc/localtime")
+        except OSError:
+            tz = ""
+    return "tr" if tz.endswith(("Istanbul", "Turkey")) else "en"
+
+
+LANG = _lang()
+EN = {
+    "＋ Aç": "＋ Open",
+    "Telefondan kitap seç": "Pick a book on the phone",
+    "Kitap seç": "Pick a book",
+    "Telefondaki klasörleri yenile": "Refresh the phone's folders",
+    "Tema": "Theme",
+    "dosya yok": "file missing",
+    "Okuduklarım": "Reading",
+    "Telefonda": "On the phone",
+    "Telefonda: ": "On the phone: ",
+    "yeni": "new",
+    "Eklenenler": "Added",
+    "Henüz kitap yok. \"＋ Aç\" ile telefondan bir PDF ya da EPUB seç. Launcher ayarlarında (izinler) "
+    "bir klasöre izin verirsen içindeki kitaplar burada kendiliğinden görünür.":
+        "No books yet. Pick a PDF or EPUB on the phone with \"＋ Open\". If you give the launcher access to a "
+        "folder (settings › permissions), the books in it show up here by themselves.",
+    "Henüz kitap yok. \"＋ Aç\" ile bir PDF ya da EPUB seç; ya da bir kitabı Kitap Kurdu ile aç.":
+        "No books yet. Pick a PDF or EPUB with \"＋ Open\", or open a book with Kitap Kurdu.",
+    "Telefondaki klasörlere bakılıyor…": "Looking through the phone's folders…",
+    "Telefondaki klasörler okunamadı ({err}).": "Couldn't read the phone's folders ({err}).",
+    "Hazırlanıyor: {name} ({size})… büyük kitaplarda biraz sürer.": "Getting it ready: {name} ({size})… big books take a while.",
+    "Kopyalanamadı: {name} {err}": "Couldn't copy: {name} {err}",
+    "Paylaş": "Share",
+    "Klasörde göster": "Show in folder",
+    "Kopyayı sil (yer açar)": "Delete the copy (frees space)",
+    "Listeden çıkar": "Remove from the list",
+    "PDF ve EPUB": "PDF and EPUB",
+    "Telefonda dosya seçiciyi açtım…": "Opened the file picker on the phone…",
+    "Kitap seçilmedi.": "No book picked.",
+    "Açılamadı: {name} ({err})": "Couldn't open: {name} ({err})",
+    "‹ Kitaplık": "‹ Library",
+    "Yer imi": "Bookmark",
+    "Yer imleri, içindekiler": "Bookmarks, contents",
+    "Metin": "Text",
+    "Sayfa": "Page",
+    "Bölüm": "Chapter",
+    "Ara": "Find",
+    "Seç": "Select",
+    "Kopyala": "Copy",
+    "Çift sayfayı böl": "Split double pages",
+    "kitapta ara": "search the book",
+    "Sonraki": "Next",
+    " sol": " left",
+    " sağ": " right",
+    "böl. ": "ch. ",
+    "s.": "p.",
+    "sürüm {v}": "version {v}",
+    "Basılı tutup sürükleyerek seç, sonra ⋯ › Kopyala.": "Press and drag to select, then ⋯ › Copy.",
+    "Seçmek istediğin yazının üstünden parmağını çapraz sürükle; bırakınca kopyalanır.":
+        "Drag your finger across the text you want; it's copied when you let go.",
+    "Burada seçilebilir yazı yok (taranmış sayfa olabilir).": "No selectable text here (it may be a scanned page).",
+    "(Bu bölüm boş.)": "(This chapter is empty.)",
+    "(Bu sayfada okunabilir yazı yok; taranmış bir sayfa olabilir. \"Sayfa\" görünümüne geç.)":
+        "(No readable text on this page; it may be scanned. Switch to the \"Page\" view.)",
+    "seçili yazı": "the selected text",
+    "bölümün tüm yazısı": "the whole chapter's text",
+    "sayfanın tüm yazısı": "the whole page's text",
+    "Kopyalanacak yazı yok.": "No text to copy.",
+    "Kopyalandı: {what} ({n} karakter).": "Copied: {what} ({n} characters).",
+    "\"{q}\" bulunamadı.": "\"{q}\" not found.",
+    "\"{q}\": {where} {p}, burada {n} sonuç.": "\"{q}\": {where} {p}, {n} matches here.",
+    "aranıyor… {a}/{b}": "searching… {a}/{b}",
+    "bölüm": "chapter",
+    "Yer imi kaldırıldı.": "Bookmark removed.",
+    "Not": "Note",
+    "{where} {p} için not (isteğe bağlı)": "Note for {where} {p} (optional)",
+    "Kaydet": "Save",
+    "Yer imi kaydedildi: {where} {p}": "Bookmark saved: {where} {p}",
+    "‹ Geri": "‹ Back",
+    "Yer imleri": "Bookmarks",
+    "İçindekiler": "Contents",
+    "Henüz yer imi yok. Okurken ☆ düğmesine bas.": "No bookmarks yet. Tap ☆ while reading.",
+    "Dokun: oraya git · Basılı tut: notu düzenle": "Tap: go there · Hold: edit the note",
+    "Bu kitapta içindekiler bilgisi yok.": "This book has no table of contents.",
+}
+
+
+def T(s, **kw):
+    """Arayüz yazısı: Türkçe asıl metin, İngilizcede EN'deki karşılığı; {ad} yerlerine kw doldurulur."""
+    if LANG != "tr":
+        s = EN.get(s, s)
+    return s.format(**kw) if kw else s
 DATA = os.path.expanduser("~/.local/share/kitap-kurdu")
 LIB = os.path.expanduser("~/Kitap Kurdu Kitaplığı")
 THUMBS = os.path.join(DATA, "kapaklar")
@@ -493,19 +597,19 @@ class Reader(Gtk.Application):
         t = Gtk.Label(label=APP, xalign=0)
         t.add_css_class("title")
         tb.append(t)
-        v = Gtk.Label(label=f"sürüm {VERSION}", xalign=0)
+        v = Gtk.Label(label=T("sürüm {v}", v=VERSION), xalign=0)
         v.add_css_class("muted")
         v.add_css_class("version")
         tb.append(v)
         bar.append(tb)
-        b = Gtk.Button(label="＋ Aç", tooltip_text="Telefondan kitap seç" if PHONE else "Kitap seç")
+        b = Gtk.Button(label=T("＋ Aç"), tooltip_text=T("Telefondan kitap seç") if PHONE else T("Kitap seç"))
         b.connect("clicked", self.on_pick if PHONE else self.on_pick_desktop)
         bar.append(b)
         if PHONE:
-            b = Gtk.Button(label="⟳", tooltip_text="Telefondaki klasörleri yenile")
+            b = Gtk.Button(label="⟳", tooltip_text=T("Telefondaki klasörleri yenile"))
             b.connect("clicked", lambda *_: self.sync_phone(force=True))
             bar.append(b)
-        self.lib_theme_btn = Gtk.Button(label=THEME_ICONS[self.state["theme"]], tooltip_text="Tema")
+        self.lib_theme_btn = Gtk.Button(label=THEME_ICONS[self.state["theme"]], tooltip_text=T("Tema"))
         self.lib_theme_btn.connect("clicked", self.on_theme)
         bar.append(self.lib_theme_btn)
         box.append(bar)
@@ -620,10 +724,10 @@ class Reader(Gtk.Application):
             pct = int(b.get("pct", pg * 100 / n if n else 0))
             exists = os.path.exists(p)
             cards.append(self.make_card(b.get("title") or os.path.basename(p), kind_of(p),
-                                        f"%{pct}" + (f" · s.{pg}/{n}" if b.get("kind", "pdf") == "pdf" else "") if exists else "dosya yok",
+                                        (f"%{pct}" if LANG == "tr" else f"{pct}%") + (f" · {T('s.')}{pg}/{n}" if b.get("kind", "pdf") == "pdf" else "") if exists else T("dosya yok"),
                                         lambda p=p: self.open_path(p), lambda w, p=p: self.book_menu(p, w),
                                         ("yerel", p) if exists else None))
-        section("Okuduklarım", cards)
+        section(T("Okuduklarım"), cards)
         cards = []
         for it in sorted(phone, key=lambda i: i["name"].lower()):
             lp = self.local_for(it)
@@ -634,18 +738,18 @@ class Reader(Gtk.Application):
                                         ("yerel", lp) if ready else ("tel", it)))
         folders = sorted({it["folder"] for it in self.state["phone"]})
         if PHONE:
-            section("Telefonda: " + ", ".join(folders) if folders else "Telefonda", cards)
+            section(T("Telefonda: ") + ", ".join(folders) if folders else T("Telefonda"), cards)
         cards = []
         for p, b in added:
-            cards.append(self.make_card(b.get("title") or os.path.basename(p), kind_of(p), "yeni",
+            cards.append(self.make_card(b.get("title") or os.path.basename(p), kind_of(p), T("yeni"),
                                         lambda p=p: self.open_path(p), lambda w, p=p: self.book_menu(p, w),
                                         ("yerel", p) if os.path.exists(p) else None))
-        section("Eklenenler", cards)
+        section(T("Eklenenler"), cards)
         if not self.lib_box.get_first_child():
-            self.lib_status.set_text(
+            self.lib_status.set_text(T(
                 "Henüz kitap yok. \"＋ Aç\" ile telefondan bir PDF ya da EPUB seç. Launcher ayarlarında (izinler) "
-                "bir klasöre izin verirsen içindeki kitaplar burada kendiliğinden görünür." if PHONE else
-                "Henüz kitap yok. \"＋ Aç\" ile bir PDF ya da EPUB seç; ya da bir kitabı Kitap Kurdu ile aç.")
+                "bir klasöre izin verirsen içindeki kitaplar burada kendiliğinden görünür.") if PHONE else T(
+                "Henüz kitap yok. \"＋ Aç\" ile bir PDF ya da EPUB seç; ya da bir kitabı Kitap Kurdu ile aç."))
         elif not PHONE:
             self.lib_status.set_text("")
         GLib.idle_add(self._next_thumb)
@@ -705,7 +809,7 @@ class Reader(Gtk.Application):
         """Launcher'a izin verilmiş telefon klasörlerindeki PDF ve EPUB'ları listeler (kopyalamaz)."""
         if not PHONE or (self._busy and not force):
             return
-        self.lib_status.set_text("Telefondaki klasörlere bakılıyor…")
+        self.lib_status.set_text(T("Telefondaki klasörlere bakılıyor…"))
 
         def run():
             items, err = [], ""
@@ -727,7 +831,7 @@ class Reader(Gtk.Application):
 
     def phone_synced(self, items, err):
         if err:
-            self.lib_status.set_text(f"Telefondaki klasörler okunamadı ({err}).")
+            self.lib_status.set_text(T("Telefondaki klasörler okunamadı ({err}).", err=err))
         else:
             self.lib_status.set_text("")
             if items != self.state["phone"]:
@@ -745,7 +849,7 @@ class Reader(Gtk.Application):
         if self._busy:
             return
         self._busy = True
-        self.lib_status.set_text(f"Hazırlanıyor: {it['name'].strip()} ({human(it['size'])})… büyük kitaplarda biraz sürer.")
+        self.lib_status.set_text(T("Hazırlanıyor: {name} ({size})… büyük kitaplarda biraz sürer.", name=it['name'].strip(), size=human(it['size'])))
 
         def run():
             err = ""
@@ -766,7 +870,7 @@ class Reader(Gtk.Application):
             self.add_to_library([lp], refresh=False)
             self.open_path(lp)
         else:
-            self.lib_status.set_text(f"Kopyalanamadı: {it['name'].strip()} {err}")
+            self.lib_status.set_text(T("Kopyalanamadı: {name} {err}", name=it['name'].strip(), err=err))
             log(f"get {it['name']}: {err}")
         return False
 
@@ -774,10 +878,10 @@ class Reader(Gtk.Application):
         pop = Gtk.Popover()
         pop.set_parent(widget)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        acts = [("Paylaş" if PHONE else "Klasörde göster", lambda: self.share(path))]
+        acts = [(T("Paylaş") if PHONE else T("Klasörde göster"), lambda: self.share(path))]
         if path.startswith(LIB + os.sep):
-            acts.append(("Kopyayı sil (yer açar)", lambda: self.remove_book(path, delete=True)))
-        acts.append(("Listeden çıkar", lambda: self.remove_book(path)))
+            acts.append((T("Kopyayı sil (yer açar)"), lambda: self.remove_book(path, delete=True)))
+        acts.append((T("Listeden çıkar"), lambda: self.remove_book(path)))
         for label, fn in acts:
             b = Gtk.Button(label=label)
             b.connect("clicked", lambda _b, f=fn: (pop.popdown(), f()))
@@ -820,8 +924,8 @@ class Reader(Gtk.Application):
 
     def on_pick_desktop(self, *_):
         """Masaüstünde: dosya seçiciyle PDF/EPUB seçilir, yerinde açılır (kopyalanmaz)."""
-        dlg = Gtk.FileDialog(title="Kitap seç")
-        flt = Gtk.FileFilter(name="PDF ve EPUB")
+        dlg = Gtk.FileDialog(title=T("Kitap seç"))
+        flt = Gtk.FileFilter(name=T("PDF ve EPUB"))
         for pat in ("*.pdf", "*.PDF", "*.epub", "*.EPUB"):
             flt.add_pattern(pat)
         store = Gio.ListStore.new(Gtk.FileFilter)
@@ -844,7 +948,7 @@ class Reader(Gtk.Application):
         dlg.open_multiple(self.win, None, done)
 
     def on_pick(self, *_):
-        self.lib_status.set_text("Telefonda dosya seçiciyi açtım…")
+        self.lib_status.set_text(T("Telefonda dosya seçiciyi açtım…"))
         dest = os.path.join(LIB, "Seçilenler")
         os.makedirs(dest, exist_ok=True)
 
@@ -890,7 +994,7 @@ class Reader(Gtk.Application):
 
     def picked(self, paths, err=""):
         if not paths:
-            self.lib_status.set_text("Kitap seçilmedi." + (f" ({err})" if err else ""))
+            self.lib_status.set_text(T("Kitap seçilmedi.") + (f" ({err})" if err else ""))
             return False
         self.add_to_library(paths, refresh=False)
         self.lib_status.set_text("")
@@ -905,41 +1009,41 @@ class Reader(Gtk.Application):
         top = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         top.add_css_class("bar")
         r1 = Gtk.Box(spacing=4)
-        b = Gtk.Button(label="‹ Kitaplık"); b.connect("clicked", self.back_to_library); r1.append(b)
+        b = Gtk.Button(label=T("‹ Kitaplık")); b.connect("clicked", self.back_to_library); r1.append(b)
         self.title_lbl = Gtk.Label(xalign=0, hexpand=True, ellipsize=3)
         self.title_lbl.add_css_class("title")
         r1.append(self.title_lbl)
-        self.mark_btn = Gtk.ToggleButton(label="☆", tooltip_text="Yer imi")
+        self.mark_btn = Gtk.ToggleButton(label="☆", tooltip_text=T("Yer imi"))
         self.mark_handler = self.mark_btn.connect("toggled", self.on_mark_toggle)
         r1.append(self.mark_btn)
-        b = Gtk.Button(label="☰", tooltip_text="Yer imleri, içindekiler"); b.connect("clicked", self.show_marks); r1.append(b)
+        b = Gtk.Button(label="☰", tooltip_text=T("Yer imleri, içindekiler")); b.connect("clicked", self.show_marks); r1.append(b)
         top.append(r1)
         r2 = Gtk.Box(spacing=4)
-        self.mode_btn = Gtk.Button(label="Metin"); self.mode_btn.connect("clicked", self.toggle_mode); r2.append(self.mode_btn)
+        self.mode_btn = Gtk.Button(label=T("Metin")); self.mode_btn.connect("clicked", self.toggle_mode); r2.append(self.mode_btn)
         b = Gtk.Button(label="A−"); b.connect("clicked", lambda *_: self.size(-1)); r2.append(b)
         b = Gtk.Button(label="A+"); b.connect("clicked", lambda *_: self.size(+1)); r2.append(b)
-        self.theme_btn = Gtk.Button(label=THEME_ICONS[self.state["theme"]], tooltip_text="Tema")
+        self.theme_btn = Gtk.Button(label=THEME_ICONS[self.state["theme"]], tooltip_text=T("Tema"))
         self.theme_btn.connect("clicked", self.on_theme); r2.append(self.theme_btn)
-        b = Gtk.Button(label="Ara"); b.connect("clicked", self.toggle_search); r2.append(b)
+        b = Gtk.Button(label=T("Ara")); b.connect("clicked", self.toggle_search); r2.append(b)
         r2.append(Gtk.Box(hexpand=True))
         more = Gtk.Button(label="⋯")
         pop = Gtk.Popover()
         pop.set_parent(more)
         more.connect("clicked", lambda *_: pop.popup())
         pv = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        self.sel_btn = Gtk.ToggleButton(label="Seç"); self.sel_btn.connect("toggled", self.on_select_toggle); pv.append(self.sel_btn)
-        b = Gtk.Button(label="Kopyala"); b.connect("clicked", lambda *_: (pop.popdown(), self.copy())); pv.append(b)
-        self.split_btn = Gtk.ToggleButton(label="Çift sayfayı böl", active=True)
+        self.sel_btn = Gtk.ToggleButton(label=T("Seç")); self.sel_btn.connect("toggled", self.on_select_toggle); pv.append(self.sel_btn)
+        b = Gtk.Button(label=T("Kopyala")); b.connect("clicked", lambda *_: (pop.popdown(), self.copy())); pv.append(b)
+        self.split_btn = Gtk.ToggleButton(label=T("Çift sayfayı böl"), active=True)
         self.split_handler = self.split_btn.connect("toggled", self.on_split_toggle); pv.append(self.split_btn)
-        b = Gtk.Button(label="Paylaş" if PHONE else "Klasörde göster"); b.connect("clicked", lambda *_: (pop.popdown(), self.book and self.share(self.book.path))); pv.append(b)
+        b = Gtk.Button(label=T("Paylaş") if PHONE else T("Klasörde göster")); b.connect("clicked", lambda *_: (pop.popdown(), self.book and self.share(self.book.path))); pv.append(b)
         pop.set_child(pv)
         r2.append(more)
         top.append(r2)
         self.search_row = Gtk.Box(spacing=4, visible=False)
-        self.search_entry = Gtk.Entry(hexpand=True, placeholder_text="kitapta ara")
+        self.search_entry = Gtk.Entry(hexpand=True, placeholder_text=T("kitapta ara"))
         self.search_entry.connect("activate", lambda *_: self.search(new=True))
         self.search_row.append(self.search_entry)
-        b = Gtk.Button(label="Sonraki"); b.connect("clicked", lambda *_: self.search(new=False)); self.search_row.append(b)
+        b = Gtk.Button(label=T("Sonraki")); b.connect("clicked", lambda *_: self.search(new=False)); self.search_row.append(b)
         b = Gtk.Button(label="✕"); b.connect("clicked", self.toggle_search); self.search_row.append(b)
         top.append(self.search_row)
         self.status = Gtk.Label(xalign=0, visible=False, wrap=True)
@@ -1022,7 +1126,7 @@ class Reader(Gtk.Application):
         try:
             self.book = open_book(path)
         except Exception as e:
-            self.lib_status.set_text(f"Açılamadı: {os.path.basename(path)} ({e})")
+            self.lib_status.set_text(T("Açılamadı: {name} ({err})", name=os.path.basename(path), err=e))
             log(f"açılamadı {path}: {e}")
             return
         info = self.state["books"].setdefault(path, {"marks": {}})
@@ -1076,8 +1180,8 @@ class Reader(Gtk.Application):
             self.hits = []
         self.sel = None
         epub = self.book.kind == "epub"
-        half = (" sol", " sağ")[self.side] if self.mode == "sayfa" and self.split_here() else ""
-        self.page_lbl.set_text(f"{'böl. ' if epub else ''}{self.cur + 1}{half}/{self.book.n}")
+        half = T((" sol", " sağ")[self.side]) if self.mode == "sayfa" and self.split_here() else ""
+        self.page_lbl.set_text(f"{T('böl. ') if epub else ''}{self.cur + 1}{half}/{self.book.n}")
         self._slider_lock = True
         self.slider.set_value(self.cur + 1)
         self._slider_lock = False
@@ -1088,7 +1192,7 @@ class Reader(Gtk.Application):
         self.mark_btn.set_active(str(self.cur) in self.info()["marks"])
         self.mark_btn.set_label("★" if self.mark_btn.get_active() else "☆")
         self.mark_btn.handler_unblock(self.mark_handler)
-        self.mode_btn.set_label("Sayfa" if self.mode == "metin" else "Metin")
+        self.mode_btn.set_label(T("Sayfa") if self.mode == "metin" else T("Metin"))
         self.view.set_visible_child_name(self.mode)
         if self.mode == "metin":
             self.fill_text()
@@ -1333,9 +1437,9 @@ class Reader(Gtk.Application):
         self.select_mode = b.get_active()
         self.tv.set_can_target(self.select_mode)
         if self.select_mode and self.mode == "metin":
-            self.note("Basılı tutup sürükleyerek seç, sonra ⋯ › Kopyala.")
+            self.note(T("Basılı tutup sürükleyerek seç, sonra ⋯ › Kopyala."))
         elif self.select_mode:
-            self.note("Seçmek istediğin yazının üstünden parmağını çapraz sürükle; bırakınca kopyalanır.")
+            self.note(T("Seçmek istediğin yazının üstünden parmağını çapraz sürükle; bırakınca kopyalanır."))
         else:
             self.note(None)
             self.sel = None
@@ -1362,7 +1466,7 @@ class Reader(Gtk.Application):
             if self.selected_page_text():
                 self.copy()
             else:
-                self.note("Burada seçilebilir yazı yok (taranmış sayfa olabilir).")
+                self.note(T("Burada seçilebilir yazı yok (taranmış sayfa olabilir)."))
 
     def selected_page_text(self):
         if not self.sel or self.book.kind != "pdf":
@@ -1388,11 +1492,11 @@ class Reader(Gtk.Application):
                 log(f"epub bölüm {self.cur}: {e}")
                 buf.set_text(self.book.text(self.cur))
             if buf.get_char_count() == 0:
-                buf.set_text("(Bu bölüm boş.)")
+                buf.set_text(T("(Bu bölüm boş.)"))
         else:
             body = reflow(self.book.text(self.cur))
             buf.set_text(body if body.strip() else
-                         "(Bu sayfada okunabilir yazı yok; taranmış bir sayfa olabilir. \"Sayfa\" görünümüne geç.)")
+                         T("(Bu sayfada okunabilir yazı yok; taranmış bir sayfa olabilir. \"Sayfa\" görünümüne geç.)"))
         q = self.search_entry.get_text().strip().lower()
         if q and self.search_row.get_visible():
             text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True).lower()
@@ -1444,18 +1548,18 @@ class Reader(Gtk.Application):
             buf = self.tv.get_buffer()
             b = buf.get_selection_bounds()
             text = buf.get_text(b[0], b[1], False) if b else buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
-            what = "seçili yazı" if b else ("bölümün" if self.book.kind == "epub" else "sayfanın") + " tüm yazısı"
+            what = T("seçili yazı") if b else T("bölümün tüm yazısı" if self.book.kind == "epub" else "sayfanın tüm yazısı")
         else:
             text = self.selected_page_text()
-            what = "seçili yazı"
+            what = T("seçili yazı")
             if not text:
                 text = reflow(self.book.text(self.cur))
-                what = "sayfanın tüm yazısı"
+                what = T("sayfanın tüm yazısı")
         if not text.strip():
-            self.note("Kopyalanacak yazı yok.")
+            self.note(T("Kopyalanacak yazı yok."))
             return
         Gdk.Display.get_default().get_clipboard().set(text)
-        self.note(f"Kopyalandı: {what} ({len(text)} karakter).")
+        self.note(T("Kopyalandı: {what} ({n} karakter).", what=what, n=len(text)))
 
     def share(self, path):
         if PHONE:
@@ -1496,7 +1600,7 @@ class Reader(Gtk.Application):
         def step():
             for _ in range(4):
                 if state["seen"] >= self.book.n:
-                    self.note(f"\"{q}\" bulunamadı.")
+                    self.note(T("\"{q}\" bulunamadı.", q=q))
                     self.search_job = None
                     return False
                 p = state["p"] % self.book.n
@@ -1511,13 +1615,13 @@ class Reader(Gtk.Application):
                     count = self.book.text(p).lower().count(ql)
                 if count:
                     self.show_page(p, keep_hits=True)
-                    where = "bölüm" if self.book.kind == "epub" else "s."
-                    self.note(f"\"{q}\": {where} {p + 1}, burada {count} sonuç.")
+                    where = T("bölüm" if self.book.kind == "epub" else "s.")
+                    self.note(T("\"{q}\": {where} {p}, burada {n} sonuç.", q=q, where=where, p=p + 1, n=count))
                     self.search_job = None
                     return False
                 state["p"] += 1
                 state["seen"] += 1
-            self.note(f"aranıyor… {state['p'] % self.book.n + 1}/{self.book.n}")
+            self.note(T("aranıyor… {a}/{b}", a=state['p'] % self.book.n + 1, b=self.book.n))
             return True
 
         self.search_job = GLib.idle_add(step)
@@ -1534,17 +1638,17 @@ class Reader(Gtk.Application):
         else:
             marks.pop(k, None)
             save_state(self.state)
-            self.note("Yer imi kaldırıldı.")
+            self.note(T("Yer imi kaldırıldı."))
 
     def edit_note(self, page):
-        d = Gtk.Window(transient_for=self.win, modal=True, title="Not")
+        d = Gtk.Window(transient_for=self.win, modal=True, title=T("Not"))
         d.set_default_size(480, 360)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         box.add_css_class("bg")
         for m in ("start", "end", "top", "bottom"):
             getattr(box, f"set_margin_{m}")(12)
-        where = "Bölüm" if self.book.kind == "epub" else "Sayfa"
-        box.append(Gtk.Label(label=f"{where} {page + 1} için not (isteğe bağlı)", xalign=0))
+        where = T("Bölüm") if self.book.kind == "epub" else T("Sayfa")
+        box.append(Gtk.Label(label=T("{where} {p} için not (isteğe bağlı)", where=where, p=page + 1), xalign=0))
         tv = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, vexpand=True)
         tv.add_css_class("note")
         tv.get_buffer().set_text(self.info()["marks"].get(str(page), ""))
@@ -1558,8 +1662,8 @@ class Reader(Gtk.Application):
             self.info()["marks"][str(page)] = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False).strip()
             save_state(self.state)
             d.close()
-            self.note(f"Yer imi kaydedildi: {where.lower()} {page + 1}")
-        b = Gtk.Button(label="Kaydet"); b.connect("clicked", save); row.append(b)
+            self.note(T("Yer imi kaydedildi: {where} {p}", where=where.lower(), p=page + 1))
+        b = Gtk.Button(label=T("Kaydet")); b.connect("clicked", save); row.append(b)
         box.append(row)
         d.set_child(box)
         d.present()
@@ -1570,11 +1674,11 @@ class Reader(Gtk.Application):
         box.add_css_class("bg")
         bar = Gtk.Box(spacing=6)
         bar.add_css_class("bar")
-        b = Gtk.Button(label="‹ Geri")
+        b = Gtk.Button(label=T("‹ Geri"))
         b.connect("clicked", lambda *_: self.stack.set_visible_child_name("okuyucu"))
         bar.append(b)
         self.marks_tabs = {}
-        for name, label in (("imler", "Yer imleri"), ("icindekiler", "İçindekiler")):
+        for name, label in (("imler", T("Yer imleri")), ("icindekiler", T("İçindekiler"))):
             t = Gtk.ToggleButton(label=label)
             t.connect("toggled", lambda tb, n=name: tb.get_active() and self.fill_marks(n))
             if self.marks_tabs:
@@ -1607,7 +1711,7 @@ class Reader(Gtk.Application):
         v.set_margin_start(8 + depth * 16)
         h = Gtk.Box(spacing=8)
         h.append(Gtk.Label(label=text, xalign=0, hexpand=True, wrap=True))
-        pl = Gtk.Label(label=("böl. " if self.book.kind == "epub" else "s.") + str(page + 1))
+        pl = Gtk.Label(label=T("böl. " if self.book.kind == "epub" else "s.") + str(page + 1))
         pl.add_css_class("muted")
         h.append(pl)
         v.append(h)
@@ -1625,15 +1729,15 @@ class Reader(Gtk.Application):
         if which == "imler":
             marks = self.info()["marks"]
             if not marks:
-                self.marks_list.append(Gtk.Label(label="Henüz yer imi yok. Okurken ☆ düğmesine bas.", wrap=True))
-            where = "Bölüm" if self.book.kind == "epub" else "Sayfa"
+                self.marks_list.append(Gtk.Label(label=T("Henüz yer imi yok. Okurken ☆ düğmesine bas."), wrap=True))
+            where = T("Bölüm") if self.book.kind == "epub" else T("Sayfa")
             for k in sorted(marks, key=int):
                 p = int(k)
                 row = self.add_row(f"{where} {p + 1}", p, marks[k] or None)
                 lp = Gtk.GestureLongPress()
                 lp.connect("pressed", lambda g, x, y, pp=p: self.edit_note(pp))
                 row.add_controller(lp)
-            hint = Gtk.Label(label="Dokun: oraya git · Basılı tut: notu düzenle", wrap=True)
+            hint = Gtk.Label(label=T("Dokun: oraya git · Basılı tut: notu düzenle"), wrap=True)
             hint.add_css_class("muted")
             self.marks_list.append(hint)
         else:
@@ -1641,7 +1745,7 @@ class Reader(Gtk.Application):
             for title, page, depth in toc:
                 self.add_row(title, page, depth=depth)
             if not toc:
-                self.marks_list.append(Gtk.Label(label="Bu kitapta içindekiler bilgisi yok.", wrap=True))
+                self.marks_list.append(Gtk.Label(label=T("Bu kitapta içindekiler bilgisi yok."), wrap=True))
 
     def goto_from_list(self, row):
         if hasattr(row, "page"):

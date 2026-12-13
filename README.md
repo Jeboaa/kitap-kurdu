@@ -8,6 +8,10 @@ PDF ve EPUB'ları e-kitap gibi okumak için sade, hafif, dokunmaya uygun bir oku
 [omalauncher](https://github.com/SimonSchubert/omalauncher) içinde çalışan Arch Linux ARM için yazıldı;
 GTK4 olan masaüstü Linux'ta da çalışır.
 
+Arayüz Türkçe ve İngilizce: sistem dili Türkçeyse Türkçe, başka her dilde kendiliğinden İngilizce açılır
+(telefonda, Türkiye saat dilimi Türkçe sayılır; `KITAP_KURDU_LANG=tr` ya da `en` ile seçilebilir). Kitapların
+dili fark etmez: her dilde PDF ve EPUB okunur.
+
 Yalnızca okumak için: bölme, birleştirme ya da düzenleme yok.
 
 - **E-mürekkep gibi ekran**: e-ink, sepya ve gece temaları (☀ ◐ ☾); göz yormayan sayfa ve yazı.
@@ -61,7 +65,11 @@ MIT
 
 *Kitap kurdu* is Turkish for "bookworm". A simple, light, touch-friendly reader for reading PDFs and EPUBs
 like e-books. Written for Arch Linux ARM running inside [omalauncher](https://github.com/SimonSchubert/omalauncher)
-on an Android phone; it runs on desktop Linux with GTK4 too. The interface is in Turkish.
+on an Android phone; it runs on desktop Linux with GTK4 too.
+
+The interface is in English and Turkish: Turkish when the system language is Turkish, English for every other
+language, chosen by itself (on the phone, a Turkish time zone counts as Turkish; set `KITAP_KURDU_LANG=en` or `tr`
+to choose). Books can be in any language.
 
 For reading only: no splitting, merging or editing.
 

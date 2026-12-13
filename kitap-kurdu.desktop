@@ -1,8 +1,10 @@
 [Desktop Entry]
 Type=Application
 Name=Kitap Kurdu
-GenericName=E-kitap okuyucu
-Comment=PDF ve EPUB'ları e-mürekkep görünümünde, metin modu, yer imi ve aramayla oku
+GenericName=E-book reader
+GenericName[tr]=E-kitap okuyucu
+Comment=Read PDFs and EPUBs in an e-ink look, with a text mode, bookmarks and search
+Comment[tr]=PDF ve EPUB'ları e-mürekkep görünümünde, metin modu, yer imi ve aramayla oku
 Exec=kitap-kurdu %f
 Icon=kitap-kurdu
 Terminal=false
